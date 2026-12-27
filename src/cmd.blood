@@ -1,0 +1,45 @@
+namespace brooom
+
+// Direct-stream command buffer mirroring brooom-cmd.
+@derive(Copy)
+pub enum CmdToken {
+    BeginRenderPass { clear_rgba: u32, clear_depth: f32 }
+    BindPipeline { pipeline_id: u32, shade_mode: u32 }
+    BindMesh { mesh_id: u32 }
+    Draw { first_tri: u32, tri_count: u32 }
+    EndRenderPass
+}
+
+pub struct CommandBuffer {
+    pub tokens: Vec<CmdToken> = []
+    pub recording: bool = false
+    pub submitted_count: u64 = 0u64
+}
+
+pub fn CommandBuffer.new() -> CommandBuffer {
+    CommandBuffer {
+        tokens: Vec.with_capacity<CmdToken>(32u64)
+        recording: false
+        submitted_count: 0u64
+    }
+}
+
+pub fn CommandBuffer.begin(mut cb: CommandBuffer) {
+    cb.tokens.clear()
+    cb.recording = true
+}
+
+pub fn CommandBuffer.push(mut cb: CommandBuffer, tok: CmdToken) {
+    if cb.recording {
+        cb.tokens.push(tok)
+    }
+}
+
+pub fn CommandBuffer.end(mut cb: CommandBuffer) {
+    cb.recording = false
+}
+
+pub fn CommandBuffer.reset(mut cb: CommandBuffer) {
+    cb.tokens.clear()
+    cb.recording = false
+}

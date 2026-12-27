@@ -1,0 +1,11 @@
+Package {
+    name: "brooom"
+    entry: "brooom.main"
+    ffi: Ffi {
+        symbols: ["vk*", "brooom_*"]
+        common: Link {
+            c_sources: ["src/icd_state.c", "src/icd_vk_loader.c"]
+            include_dirs: ["include"]
+        }
+    }
+}

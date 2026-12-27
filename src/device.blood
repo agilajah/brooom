@@ -1,0 +1,92 @@
+namespace brooom
+
+pub struct Mesh {
+    pub verts: Vec<Vertex> = []
+    pub indices: Vec<u32> = []
+}
+
+pub struct BrooomDevice {
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub budget: MemoryBudget = MemoryBudget {}
+    pub sched: SuperTileScheduler = SuperTileScheduler {}
+    pub fb: Vec<u32> = []
+    pub cmd: CommandBuffer = CommandBuffer {}
+    pub shaders: Vec<SpirvModule> = []
+    pub meshes: Vec<Mesh> = []
+    pub last_stats: FrameStats = FrameStats {}
+}
+
+pub fn BrooomDevice.new(width: u32, height: u32, budget_bytes: u64) -> Result<BrooomDevice, i32> {
+    let budget = MemoryBudget.new(budget_bytes)
+    let fb_bytes = width.to_u64() * height.to_u64() * 4u64
+    let r = MemoryBudget.try_alloc(mut budget, fb_bytes)
+    if r != VK_SUCCESS {
+        return .Err(r)
+    }
+
+    let px_count = width.to_u64() * height.to_u64()
+    let fb = Vec.with_capacity<u32>(px_count)
+    for _i in 0u64..px_count {
+        fb.push(0xFF000000u32)
+    }
+
+    .Ok(BrooomDevice {
+        width
+        height
+        budget
+        sched: SuperTileScheduler.new(width, height)
+        fb
+        cmd: CommandBuffer.new()
+        shaders: []
+        meshes: []
+        last_stats: FrameStats { width, height }
+    })
+}
+
+pub fn BrooomDevice.create_shader_module(mut dev: BrooomDevice, words: [u32]) -> Result<GenHandle, SpirvError> {
+    let m = SpirvModule.decode_and_validate(words)?
+    let bytes = words.len() * 4u64
+    if MemoryBudget.try_alloc(mut dev.budget, bytes) != VK_SUCCESS {
+        return .Err(.BadIdBound { bound: 0u32 })
+    }
+    let idx = dev.shaders.len().to_u32()
+    dev.shaders.push(move m)
+    .Ok(GenHandle { index: idx, generation: 1u32 })
+}
+
+pub fn BrooomDevice.upload_mesh(mut dev: BrooomDevice, move mesh: Mesh) -> Result<GenHandle, i32> {
+    let bytes = mesh.verts.len() * 48u64 + mesh.indices.len() * 4u64
+    let r = MemoryBudget.try_alloc(mut dev.budget, bytes)
+    if r != VK_SUCCESS {
+        return .Err(r)
+    }
+    let idx = dev.meshes.len().to_u32()
+    dev.meshes.push(move mesh)
+    .Ok(GenHandle { index: idx, generation: 1u32 })
+}
+
+pub fn BrooomDevice.submit_scene(
+    mut dev: BrooomDevice,
+    mesh_id: u32,
+    shader_opt: Option<SpirvModule>,
+    mvp: Mat4,
+    model: Mat4,
+    params: FrameParams,
+    worker_count: u32,
+) -> FrameStats needs { std.tasks.Tasks } {
+    let m = dev.meshes[mesh_id.to_u64()]
+    let stats = SuperTileScheduler.render_frame(
+        mut dev.sched,
+        m.verts.view_of(),
+        m.indices.view_of(),
+        mvp,
+        model,
+        params,
+        shader_opt,
+        mut dev.fb,
+        worker_count,
+    )
+    dev.last_stats = stats
+    stats
+}

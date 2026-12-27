@@ -1,0 +1,656 @@
+namespace brooom
+
+// BROOOM Reactor Core — demoscene procedural 3D scene + planar reflections + 8-core HUD.
+
+priv fn push_tri(mut indices: Vec<u32>, a: u32, b: u32, c: u32) {
+    indices.push(a)
+    indices.push(b)
+    indices.push(c)
+}
+
+priv fn push_vert_xform(
+    mut verts: Vec<Vertex>,
+    pos_local: Vec3,
+    norm_local: Vec3,
+    uv: Vec2,
+    color: Vec3,
+    material: u32,
+    xform: Mat4,
+) {
+    let pos = Mat4.transform_pos(xform, pos_local)
+    let normal = Vec3.normalize(Mat4.transform_dir(xform, norm_local))
+    verts.push(Vertex { pos, normal, uv, color, material })
+}
+
+// Pulsing harmonic plasma core sphere (triggers silky HDR bloom!)
+priv fn append_plasma_core(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    radius: f32,
+    seg_lon: u32,
+    seg_lat: u32,
+    time_s: f32,
+) {
+    let base_v = verts.len().to_u32()
+    let pi = std.f32.PI
+    let tau = std.f32.TAU
+
+    for iy in 0u32..=seg_lat {
+        let v = iy.to_f32() / seg_lat.to_f32()
+        let theta = v * pi
+        let (st, ct) = std.f32.sin_cos(theta)
+        for ix in 0u32..=seg_lon {
+            let u = ix.to_f32() / seg_lon.to_f32()
+            let phi = u * tau
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = Vec3.new(st * cp, ct, st * sp)
+            let ripple = 0.055 * std.f32.sin(dir.x * 6.0 + time_s * 3.8) * std.f32.cos(dir.y * 6.0 - time_s * 3.0)
+            let r = radius * (1.0 + ripple)
+            verts.push(Vertex {
+                pos: Vec3.scale(dir, r)
+                normal: dir
+                uv: Vec2.new(u, v)
+                color: Vec3.new(1.0, 0.42, 0.16)
+                material: 3u32
+            })
+        }
+    }
+
+    let stride = seg_lon + 1u32
+    for iy in 0u32..seg_lat {
+        for ix in 0u32..seg_lon {
+            let a = base_v + iy * stride + ix
+            let b = a + 1u32
+            let c = a + stride + 1u32
+            let d = a + stride
+            // Outward CCW winding
+            push_tri(mut indices, a, b, c)
+            push_tri(mut indices, a, c, d)
+        }
+    }
+}
+
+// Machined chamfered gimbal ring with crisp specular bevels!
+priv fn append_gimbal_ring(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    major_r: f32,
+    tube_w: f32,
+    tube_h: f32,
+    seg_u: u32,
+    seg_v: u32,
+    color: Vec3,
+    material: u32,
+    xform: Mat4,
+) {
+    let base_v = verts.len().to_u32()
+    let tau = std.f32.TAU
+
+    for iu in 0u32..=seg_u {
+        let u = iu.to_f32() / seg_u.to_f32()
+        let theta = u * tau
+        let (st, ct) = std.f32.sin_cos(theta)
+        let center = Vec3.new(major_r * ct, 0.0, major_r * st)
+        let radial_out = Vec3.new(ct, 0.0, st)
+        let up = Vec3.new(0.0, 1.0, 0.0)
+
+        for iv in 0u32..=seg_v {
+            let v = iv.to_f32() / seg_v.to_f32()
+            let phi = v * tau + 0.39269908 // 22.5 deg twist for flat machined top/side faces
+            let (sp, cp) = std.f32.sin_cos(phi)
+            // Squircle chamfered cross-section for sharp studio softbox reflections
+            let sc = if cp >= 0.0 { std.f32.pow(cp, 0.55) } else { -std.f32.pow(-cp, 0.55) }
+            let ss = if sp >= 0.0 { std.f32.pow(sp, 0.55) } else { -std.f32.pow(-sp, 0.55) }
+            let offset = Vec3.add(Vec3.scale(radial_out, sc * tube_w), Vec3.scale(up, ss * tube_h))
+            let pos_l = Vec3.add(center, offset)
+            let norm_l = Vec3.normalize(Vec3.add(Vec3.scale(radial_out, cp), Vec3.scale(up, sp)))
+            push_vert_xform(mut verts, pos_l, norm_l, Vec2.new(u, v), color, material, xform)
+        }
+    }
+
+    let stride = seg_v + 1u32
+    for iu in 0u32..seg_u {
+        for iv in 0u32..seg_v {
+            let a = base_v + iu * stride + iv
+            let b = a + stride
+            let c = b + 1u32
+            let d = a + 1u32
+            push_tri(mut indices, a, d, c)
+            push_tri(mut indices, a, c, b)
+        }
+    }
+}
+
+priv fn torus_knot_point(t: f32) -> Vec3 {
+    let (s2, c2) = std.f32.sin_cos(2.0 * t)
+    let (s3, c3) = std.f32.sin_cos(3.0 * t)
+    let r = 0.88 + 0.30 * c3
+    Vec3.new(r * c2, 0.44 * s3, r * s2)
+}
+
+priv fn append_knot_conduit(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    seg_u: u32,
+    seg_v: u32,
+    tube_r: f32,
+    xform: Mat4,
+) {
+    let base_v = verts.len().to_u32()
+    let tau = std.f32.TAU
+
+    for iu in 0u32..=seg_u {
+        let u = iu.to_f32() / seg_u.to_f32()
+        let t = u * tau
+        let p = torus_knot_point(t)
+        let p_next = torus_knot_point(t + 0.004)
+        let tangent = Vec3.normalize(Vec3.sub(p_next, p))
+        let side = Vec3.normalize(Vec3.cross(tangent, Vec3.new(0.0, 1.0, 0.0)))
+        let up = Vec3.normalize(Vec3.cross(side, tangent))
+
+        let mix_t = 0.5 + 0.5 * std.f32.sin(t * 2.0 + 0.4)
+        let col = Vec3.lerp(
+            Vec3.new(0.88, 0.08, 0.16)
+            Vec3.new(1.00, 0.62, 0.14)
+            mix_t * mix_t
+        )
+
+        for iv in 0u32..=seg_v {
+            let v = iv.to_f32() / seg_v.to_f32()
+            let phi = v * tau
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let radial = Vec3.add(Vec3.scale(side, cp), Vec3.scale(up, sp))
+            let pos_l = Vec3.add(p, Vec3.scale(radial, tube_r))
+            push_vert_xform(mut verts, pos_l, radial, Vec2.new(u, v), col, 1u32, xform)
+        }
+    }
+
+    let stride = seg_v + 1u32
+    for iu in 0u32..seg_u {
+        for iv in 0u32..seg_v {
+            let a = base_v + iu * stride + iv
+            let b = a + stride
+            let c = b + 1u32
+            let d = a + 1u32
+            push_tri(mut indices, a, b, c)
+            push_tri(mut indices, a, c, d)
+        }
+    }
+}
+
+priv fn append_flat_tri(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    color: Vec3,
+    material: u32,
+) {
+    let n = Vec3.normalize(Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a)))
+    let base = verts.len().to_u32()
+    verts.push(Vertex { pos: a, normal: n, uv: Vec2.new(0.0, 0.0), color, material })
+    verts.push(Vertex { pos: b, normal: n, uv: Vec2.new(1.0, 0.0), color, material })
+    verts.push(Vertex { pos: c, normal: n, uv: Vec2.new(0.5, 1.0), color, material })
+    push_tri(mut indices, base, base + 1u32, base + 2u32)
+}
+
+// Elongated glowing crystal shard orbiting the reactor.
+priv fn append_crystal_shard(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    center: Vec3,
+    rx: f32,
+    ry: f32,
+    color: Vec3,
+) {
+    let p_top = Vec3.add(center, Vec3.new(0.0, ry, 0.0))
+    let p_bot = Vec3.add(center, Vec3.new(0.0, -ry, 0.0))
+    let p_px = Vec3.add(center, Vec3.new(rx, 0.0, 0.0))
+    let p_nx = Vec3.add(center, Vec3.new(-rx, 0.0, 0.0))
+    let p_pz = Vec3.add(center, Vec3.new(0.0, 0.0, rx))
+    let p_nz = Vec3.add(center, Vec3.new(0.0, 0.0, -rx))
+
+    append_flat_tri(mut verts, mut indices, p_top, p_pz, p_px, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_top, p_px, p_nz, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_top, p_nz, p_nx, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_top, p_nx, p_pz, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_bot, p_px, p_pz, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_bot, p_nz, p_px, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_bot, p_nx, p_nz, color, 4u32)
+    append_flat_tri(mut verts, mut indices, p_bot, p_pz, p_nx, color, 4u32)
+}
+
+priv fn append_floor_grid(mut verts: Vec<Vertex>, mut indices: Vec<u32>, y: f32, half_size: f32, divs: u32) {
+    let base_v = verts.len().to_u32()
+    let step = (half_size * 2.0) / divs.to_f32()
+    let n = Vec3.new(0.0, 1.0, 0.0)
+    let col = Vec3.new(0.06, 0.08, 0.14)
+
+    for iz in 0u32..=divs {
+        let z = -half_size + iz.to_f32() * step
+        for ix in 0u32..=divs {
+            let x = -half_size + ix.to_f32() * step
+            verts.push(Vertex {
+                pos: Vec3.new(x, y, z)
+                normal: n
+                uv: Vec2.new(ix.to_f32(), iz.to_f32())
+                color: col
+                material: 2u32
+            })
+        }
+    }
+
+    let stride = divs + 1u32
+    for iz in 0u32..divs {
+        for ix in 0u32..divs {
+            let a = base_v + iz * stride + ix
+            let b = a + 1u32
+            let c = a + stride + 1u32
+            let d = a + stride
+            push_tri(mut indices, a, d, c)
+            push_tri(mut indices, a, c, b)
+        }
+    }
+}
+
+// Appends a mirrored copy of verts[0..src_v_end] reflected across y = FLOOR_Y with flipped CCW winding.
+priv fn append_planar_reflection(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    src_v_end: u64,
+    src_i_end: u64,
+) {
+    let refl_base = verts.len().to_u32()
+    let two_y = 2.0 * FLOOR_Y
+    for i in 0u64..src_v_end {
+        let v = verts[i]
+        verts.push(Vertex {
+            pos: Vec3.new(v.pos.x, two_y - v.pos.y, v.pos.z)
+            normal: Vec3.new(v.normal.x, -v.normal.y, v.normal.z)
+            uv: v.uv
+            color: v.color
+            material: v.material | 16u32
+        })
+    }
+    let tri_count = src_i_end / 3u64
+    for t in 0u64..tri_count {
+        let b = t * 3u64
+        let i0 = indices[b] + refl_base
+        let i1 = indices[b + 1u64] + refl_base
+        let i2 = indices[b + 2u64] + refl_base
+        // Swap i1/i2 so mirrored triangle remains outward CCW!
+        push_tri(mut indices, i0, i2, i1)
+    }
+}
+
+// Reuses caller's Vec capacities so animated frames allocate 0 bytes in steady state!
+pub fn build_reactor_frame_mesh(
+    time_s: f32,
+    include_reflection: bool,
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) {
+    verts.clear()
+    indices.clear()
+
+    // 1. Pulsing central plasma core
+    append_plasma_core(mut verts, mut indices, 0.62, 32u32, 18u32, time_s)
+
+    // 2. Inner crimson-gold energy conduit trefoil knot
+    let knot_xf = Mat4.mul(Mat4.rotate_y(-time_s * 0.85), Mat4.rotate_x(time_s * 0.55 + 0.35))
+    append_knot_conduit(mut verts, mut indices, 80u32, 14u32, 0.135, knot_xf)
+
+    // 3. Three counter-rotating machined gimbal rings (titanium, warm gold, mirror chrome)
+    let r1_xf = Mat4.mul(Mat4.rotate_y(time_s * 0.48 + 0.25), Mat4.rotate_x(0.42 + 0.32 * std.f32.sin(time_s * 0.62)))
+    append_gimbal_ring(mut verts, mut indices, 2.18, 0.14, 0.095, 64u32, 8u32, Vec3.new(0.68, 0.74, 0.86), 0u32, r1_xf)
+
+    let r2_xf = Mat4.mul(Mat4.rotate_z(time_s * 0.72 + 0.6), Mat4.rotate_x(-0.68 + 0.28 * std.f32.cos(time_s * 0.74)))
+    append_gimbal_ring(mut verts, mut indices, 1.72, 0.115, 0.085, 56u32, 8u32, Vec3.new(0.98, 0.66, 0.24), 1u32, r2_xf)
+
+    let r3_xf = Mat4.mul(Mat4.rotate_y(-time_s * 1.15), Mat4.rotate_z(0.55 + 0.35 * std.f32.sin(time_s * 0.9)))
+    append_gimbal_ring(mut verts, mut indices, 1.28, 0.095, 0.072, 48u32, 8u32, Vec3.new(0.90, 0.94, 1.00), 0u32, r3_xf)
+
+    // 4. Twelve orbiting neon crystal shards in a tilted halo
+    let tau = std.f32.TAU
+    let shard_count: u32 = 12u32
+    for s in 0u32..shard_count {
+        let ang = (s.to_f32() / shard_count.to_f32()) * tau + time_s * 0.45
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let rad = 2.86 + 0.14 * std.f32.sin(time_s * 2.0 + s.to_f32() * 1.2)
+        let sy = 0.48 * sa + 0.22 * std.f32.sin(time_s * 2.6 + s.to_f32() * 1.7)
+        let center = Vec3.new(rad * ca, sy, rad * sa)
+        let col = if (s % 3u32) == 0u32 {
+            Vec3.new(0.18, 1.45, 1.85) // bright electric cyan
+        } else if (s % 3u32) == 1u32 {
+            Vec3.new(1.75, 0.85, 0.22) // incandescent gold
+        } else {
+            Vec3.new(1.55, 0.28, 1.25) // neon magenta
+        }
+        append_crystal_shard(mut verts, mut indices, center, 0.13, 0.28, col)
+    }
+
+    let reactor_v_end = verts.len()
+    let reactor_i_end = indices.len()
+
+    // Put mirrored reflection FIRST, then floor grid, so floor alpha-blends over the reflection!
+    if include_reflection {
+        let refl_v_start = verts.len().to_u32()
+        let refl_i_start = indices.len()
+        append_planar_reflection(mut verts, mut indices, reactor_v_end, reactor_i_end)
+
+        // Move mirrored reflection to the front of `indices` so render order is:
+        // [mirrored reactor] -> [alpha-blended tech floor] -> [real reactor]
+        let reordered = Vec.with_capacity<u32>(indices.len() + 2048u64)
+        for i in refl_i_start..indices.len() {
+            reordered.push(indices[i])
+        }
+        let floor_i_start = reordered.len()
+        append_floor_grid(mut verts, mut reordered, FLOOR_Y, 30.0, 14u32)
+        let _floor_v_unused = refl_v_start
+        for i in 0u64..reactor_i_end {
+            reordered.push(indices[i])
+        }
+        let _f = floor_i_start
+        indices.clear()
+        for i in 0..reordered.len() {
+            indices.push(reordered[i])
+        }
+    } else {
+        append_floor_grid(mut verts, mut indices, FLOOR_Y, 30.0, 14u32)
+    }
+}
+
+pub fn build_hero_scene() -> Mesh {
+    let verts = Vec.with_capacity<Vertex>(14000u64)
+    let indices = Vec.with_capacity<u32>(75000u64)
+    build_reactor_frame_mesh(0.55, true, mut verts, mut indices)
+    Mesh { verts, indices }
+}
+
+pub fn build_scene_matrices(width: u32, height: u32, time_s: f32) -> (Mat4, Mat4, Vec3) {
+    let aspect = width.to_f32() / height.to_f32()
+    let proj = Mat4.perspective(0.74, aspect, 0.2, 90.0)
+    // Dramatic slow cinematic orbit + gentle dolly breathing
+    let orbit = time_s * 0.42 + 0.28
+    let dist = 7.35 - 0.55 * std.f32.sin(time_s * 0.55)
+    let (so, co) = std.f32.sin_cos(orbit)
+    let eye = Vec3.new(dist * so, 1.38 + 0.42 * std.f32.sin(time_s * 0.48), dist * co)
+    let target = Vec3.new(0.0, -0.35, 0.0)
+    let view = Mat4.look_at(eye, target, Vec3.new(0.0, 1.0, 0.0))
+    let vp = Mat4.mul(proj, view)
+    // Vertices are already positioned in world space -> model is identity.
+    (vp, Mat4.identity(), eye)
+}
+
+// ---------------------------------------------------------------------------
+// Crisp 5x7 pixel font HUD + Live 8-Core Activity Sparkbars
+// ---------------------------------------------------------------------------
+
+priv fn glyph_row(ch: u8, row: u32) -> u8 {
+    match ch {
+        65u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 31u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 } // A
+        66u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 17u8, 5u32 => 17u8, _ => 30u8 } // B
+        67u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 16u8, 3u32 => 16u8, 4u32 => 16u8, 5u32 => 17u8, _ => 14u8 } // C
+        68u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 30u8 } // D
+        69u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 31u8 } // E
+        70u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 16u8 } // F
+        71u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 16u8, 3u32 => 23u8, 4u32 => 17u8, 5u32 => 17u8, _ => 15u8 } // G
+        72u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 31u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 } // H
+        73u8 => match row { 0u32 => 14u8, 1u32 => 4u8,  2u32 => 4u8,  3u32 => 4u8,  4u32 => 4u8,  5u32 => 4u8,  _ => 14u8 } // I
+        74u8 => match row { 0u32 => 7u8,  1u32 => 2u8,  2u32 => 2u8,  3u32 => 2u8,  4u32 => 18u8, 5u32 => 18u8, _ => 12u8 } // J
+        75u8 => match row { 0u32 => 17u8, 1u32 => 18u8, 2u32 => 20u8, 3u32 => 24u8, 4u32 => 20u8, 5u32 => 18u8, _ => 17u8 } // K
+        76u8 => match row { 0u32 => 16u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 16u8, 4u32 => 16u8, 5u32 => 16u8, _ => 31u8 } // L
+        77u8 => match row { 0u32 => 17u8, 1u32 => 27u8, 2u32 => 21u8, 3u32 => 21u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 } // M
+        78u8 => match row { 0u32 => 17u8, 1u32 => 25u8, 2u32 => 21u8, 3u32 => 19u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 } // N
+        79u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 } // O
+        80u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 16u8 } // P
+        81u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 21u8, 5u32 => 18u8, _ => 13u8 } // Q
+        82u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 20u8, 5u32 => 18u8, _ => 17u8 } // R
+        83u8 => match row { 0u32 => 15u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 14u8, 4u32 => 1u8,  5u32 => 1u8,  _ => 30u8 } // S
+        84u8 => match row { 0u32 => 31u8, 1u32 => 4u8,  2u32 => 4u8,  3u32 => 4u8,  4u32 => 4u8,  5u32 => 4u8,  _ => 4u8 }  // T
+        85u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 } // U
+        86u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 10u8, _ => 4u8 }  // V
+        87u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 21u8, 4u32 => 21u8, 5u32 => 27u8, _ => 17u8 } // W
+        88u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 10u8, 3u32 => 4u8,  4u32 => 10u8, 5u32 => 17u8, _ => 17u8 } // X
+        89u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 10u8, 3u32 => 4u8,  4u32 => 4u8,  5u32 => 4u8,  _ => 4u8 }  // Y
+        90u8 => match row { 0u32 => 31u8, 1u32 => 1u8,  2u32 => 2u8,  3u32 => 4u8,  4u32 => 8u8,  5u32 => 16u8, _ => 31u8 } // Z
+        48u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 19u8, 3u32 => 21u8, 4u32 => 25u8, 5u32 => 17u8, _ => 14u8 } // 0
+        49u8 => match row { 0u32 => 4u8,  1u32 => 12u8, 2u32 => 4u8,  3u32 => 4u8,  4u32 => 4u8,  5u32 => 4u8,  _ => 14u8 } // 1
+        50u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 1u8,  3u32 => 6u8,  4u32 => 8u8,  5u32 => 16u8, _ => 31u8 } // 2
+        51u8 => match row { 0u32 => 30u8, 1u32 => 1u8,  2u32 => 1u8,  3u32 => 14u8, 4u32 => 1u8,  5u32 => 1u8,  _ => 30u8 } // 3
+        52u8 => match row { 0u32 => 2u8,  1u32 => 6u8,  2u32 => 10u8, 3u32 => 18u8, 4u32 => 31u8, 5u32 => 2u8,  _ => 2u8 }  // 4
+        53u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 30u8, 3u32 => 1u8,  4u32 => 1u8,  5u32 => 17u8, _ => 14u8 } // 5
+        54u8 => match row { 0u32 => 14u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 30u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 } // 6
+        55u8 => match row { 0u32 => 31u8, 1u32 => 1u8,  2u32 => 2u8,  3u32 => 4u8,  4u32 => 8u8,  5u32 => 8u8,  _ => 8u8 }  // 7
+        56u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 14u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 } // 8
+        57u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 15u8, 4u32 => 1u8,  5u32 => 1u8,  _ => 14u8 } // 9
+        43u8 => match row { 1u32 => 4u8,  2u32 => 4u8,  3u32 => 31u8, 4u32 => 4u8,  5u32 => 4u8,  _ => 0u8 }  // +
+        46u8 => match row { 5u32 => 12u8, 6u32 => 12u8, _ => 0u8 } // .
+        44u8 => match row { 4u32 => 4u8,  5u32 => 4u8,  6u32 => 8u8, _ => 0u8 } // ,
+        58u8 => match row { 1u32 => 12u8, 2u32 => 12u8, 4u32 => 12u8, 5u32 => 12u8, _ => 0u8 } // :
+        47u8 => match row { 0u32 => 1u8,  1u32 => 2u8,  2u32 => 2u8,  3u32 => 4u8,  4u32 => 8u8,  5u32 => 8u8,  _ => 16u8 } // /
+        45u8 => match row { 3u32 => 31u8, _ => 0u8 } // -
+        62u8 => match row { 0u32 => 16u8, 1u32 => 8u8, 2u32 => 4u8, 3u32 => 2u8, 4u32 => 4u8, 5u32 => 8u8, _ => 16u8 } // >
+        95u8 => match row { 6u32 => 31u8, _ => 0u8 } // _
+        124u8 => match row { _ => 4u8 } // |
+        91u8 => match row { 0u32 => 14u8, 6u32 => 14u8, _ => 8u8 } // [
+        93u8 => match row { 0u32 => 14u8, 6u32 => 14u8, _ => 2u8 } // ]
+        42u8 => match row { 2u32 => 4u8,  3u32 => 14u8, 4u32 => 4u8,  _ => 0u8 } // bullet dot *
+        _ => 0u8
+    }
+}
+
+priv fn draw_glass_rect(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    x0: u32,
+    y0: u32,
+    rw: u32,
+    rh: u32,
+    accent_r: u8,
+    accent_g: u8,
+    accent_b: u8,
+) {
+    let w_u64 = width.to_u64()
+    let x1 = if x0 + rw > width { width } else { x0 + rw }
+    let y1 = if y0 + rh > height { height } else { y0 + rh }
+
+    for y in y0..y1 {
+        let row = y.to_u64() * w_u64
+        for x in x0..x1 {
+            let idx = row + x.to_u64()
+            if x < x0 + 3u32 {
+                fb[idx] = blend_pixel_over(fb[idx], accent_r, accent_g, accent_b, 240u32)
+            } else if y == y0 || y + 1u32 == y1 || x + 1u32 == x1 {
+                fb[idx] = blend_pixel_over(fb[idx], 150u8, 175u8, 220u8, 82u32)
+            } else {
+                fb[idx] = blend_pixel_over(fb[idx], 8u8, 10u8, 18u8, 196u32)
+            }
+        }
+    }
+}
+
+priv fn draw_solid_rect(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    x0: u32,
+    y0: u32,
+    rw: u32,
+    rh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: u32,
+) {
+    let w_u64 = width.to_u64()
+    let x1 = if x0 + rw > width { width } else { x0 + rw }
+    let y1 = if y0 + rh > height { height } else { y0 + rh }
+    for y in y0..y1 {
+        let row = y.to_u64() * w_u64
+        for x in x0..x1 {
+            let idx = row + x.to_u64()
+            fb[idx] = blend_pixel_over(fb[idx], r, g, b, alpha)
+        }
+    }
+}
+
+priv fn draw_text(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    text: str,
+    start_x: u32,
+    start_y: u32,
+    scale: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let bytes: [u8] = text
+    let w_u64 = width.to_u64()
+    let cx = start_x
+    for i in 0..bytes.len() {
+        let raw = bytes[i]
+        let ch = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+        for row in 0u32..7u32 {
+            let bits = glyph_row(ch, row)
+            if bits == 0u8 { continue }
+            for col in 0u32..5u32 {
+                let shift = 4u32 - col
+                if (bits.to_u32() & (1u32 << shift)) != 0u32 {
+                    let px0 = cx + col * scale
+                    let py0 = start_y + row * scale
+                    for sy in 0u32..scale {
+                        let py = py0 + sy
+                        if py >= height { continue }
+                        let off = py.to_u64() * w_u64
+                        for sx in 0u32..scale {
+                            let px = px0 + sx
+                            if px >= width { continue }
+                            fb[off + px.to_u64()] = pack_rgba8(r, g, b, 255u8)
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx + 6u32 * scale
+    }
+}
+
+priv fn fmt_fixed1(val: f32) -> str {
+    let scaled = (val * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    "${whole}.${frac}"
+}
+
+pub fn draw_hud(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    stats: FrameStats,
+    mode_label: str,
+    subtitle: str,
+) {
+    let empty_cores: [u32; 8] = [0u32; 8]
+    draw_hud_with_cores(mut fb, width, height, stats, mode_label, subtitle, empty_cores, SHADE_STUDIO_SIMD)
+}
+
+pub fn draw_hud_with_cores(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    stats: FrameStats,
+    mode_label: str,
+    subtitle: str,
+    worker_tiles: [u32; 8],
+    shade_mode: u32,
+) {
+    // Dynamic accent color per active mode
+    let (ar, ag, ab) = match shade_mode {
+        SHADE_HEATMAP_SPLIT => (38u8, 218u8, 255u8)
+        SHADE_SPIRV_VM => (182u8, 96u8, 255u8)
+        SHADE_PASSES_SPLIT => (255u8, 178u8, 72u8)
+        _ => (255u8, 62u8, 96u8)
+    }
+
+    // Top-left title pill
+    let title = "BROOOM // BLOOD"
+    let title_px = title.len().to_u32() * 18u32
+    let sub_px = subtitle.len().to_u32() * 12u32
+    let top_inner = if title_px > sub_px { title_px } else { sub_px }
+    let top_w = top_inner + 36u32
+    let top_h = 66u32
+    draw_glass_rect(mut fb, width, height, 24u32, 22u32, top_w, top_h, ar, ag, ab)
+    draw_text(mut fb, width, height, title, 40u32, 33u32, 3u32, 252u8, 248u8, 254u8)
+    draw_text(mut fb, width, height, subtitle, 40u32, 62u32, 2u32, 152u8, 216u8, 248u8)
+
+    // Top-right 8-core live scheduler sparkbar pill (when core counts present)
+    let max_c: u32 = 0u32
+    for ci in 0u64..8u64 {
+        if worker_tiles[ci] > max_c { max_c = worker_tiles[ci] }
+    }
+    if max_c > 0u32 {
+        let cw: u32 = 178u32
+        let ch: u32 = 66u32
+        let cx0 = if width > cw + 24u32 { width - cw - 24u32 } else { 0u32 }
+        draw_glass_rect(mut fb, width, height, cx0, 22u32, cw, ch, 38u8, 218u8, 255u8)
+        draw_text(mut fb, width, height, "8 CORES * 0 ALLOC", cx0 + 12u32, 30u32, 1u32, 188u8, 224u8, 248u8)
+        let bar_base_y = 78u32
+        let bar_max_h: u32 = 34u32
+        for ci in 0u32..8u32 {
+            let v = worker_tiles[ci.to_u64()]
+            let bh_raw = (v * bar_max_h) / max_c
+            let bh = if bh_raw < 4u32 && v > 0u32 { 4u32 } else { bh_raw }
+            let bx = cx0 + 14u32 + ci * 19u32
+            let t = worker_tint_rgb(ci)
+            let tr = linear_to_srgb_u8(aces_tonemap(t.x * 1.35))
+            let tg = linear_to_srgb_u8(aces_tonemap(t.y * 1.35))
+            let tb = linear_to_srgb_u8(aces_tonemap(t.z * 1.35))
+            // Faint track
+            draw_solid_rect(mut fb, width, height, bx, bar_base_y - bar_max_h, 13u32, bar_max_h, 255u8, 255u8, 255u8, 28u32)
+            // Glowing active bar
+            if bh > 0u32 {
+                draw_solid_rect(mut fb, width, height, bx, bar_base_y - bh, 13u32, bh, tr, tg, tb, 238u32)
+            }
+        }
+    }
+
+    // 4-column pass labels right above bottom bar when in diagnostic split mode
+    if shade_mode == SHADE_PASSES_SPLIT {
+        let q = width / 4u32
+        let ly = 104u32
+        draw_glass_rect(mut fb, width, height, 24u32, ly, 162u32, 26u32, 255u8, 62u8, 96u8)
+        draw_text(mut fb, width, height, "PBR + BLOOM", 36u32, ly + 6u32, 2u32, 252u8, 248u8, 252u8)
+
+        draw_glass_rect(mut fb, width, height, q + 14u32, ly, 136u32, 26u32, 56u8, 224u8, 255u8)
+        draw_text(mut fb, width, height, "WIREFRAME", q + 26u32, ly + 6u32, 2u32, 168u8, 242u8, 255u8)
+
+        draw_glass_rect(mut fb, width, height, q * 2u32 + 14u32, ly, 118u32, 26u32, 255u8, 178u8, 72u8)
+        draw_text(mut fb, width, height, "NORMALS", q * 2u32 + 26u32, ly + 6u32, 2u32, 255u8, 220u8, 152u8)
+
+        draw_glass_rect(mut fb, width, height, q * 3u32 + 14u32, ly, 118u32, 26u32, 188u8, 92u8, 255u8)
+        draw_text(mut fb, width, height, "Z-DEPTH", q * 3u32 + 26u32, ly + 6u32, 2u32, 224u8, 186u8, 255u8)
+    }
+
+    // Bottom-left telemetry pill
+    let ms = stats.render_ns.to_f32() / 1_000_000.0
+    let fps = if ms > 0.05 { 1000.0 / ms } else { 0.0 }
+    let ms_s = fmt_fixed1(ms)
+    let fps_s = fmt_fixed1(fps)
+    let line1 = "${stats.width}X${stats.height} * ${fps_s} FPS * ${ms_s} MS * ${stats.worker_threads} CORES"
+    let line2 = "TRIS ${stats.tri_visible}/${stats.tri_input} * TILES ${stats.active_tiles}/${stats.total_tiles} * ${mode_label}"
+
+    let l1_px = line1.len().to_u32() * 12u32
+    let l2_px = line2.len().to_u32() * 12u32
+    let bot_inner = if l1_px > l2_px { l1_px } else { l2_px }
+    let bot_h = 56u32
+    let bot_y = if height > bot_h + 22u32 { height - bot_h - 22u32 } else { 0u32 }
+    let bot_w = bot_inner + 36u32
+    draw_glass_rect(mut fb, width, height, 24u32, bot_y, bot_w, bot_h, ar, ag, ab)
+    draw_text(mut fb, width, height, line1, 40u32, bot_y + 11u32, 2u32, 244u8, 248u8, 252u8)
+    draw_text(mut fb, width, height, line2, 40u32, bot_y + 32u32, 2u32, 255u8, 178u8, 72u8)
+}

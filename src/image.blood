@@ -1,0 +1,117 @@
+namespace brooom
+
+// Pure-Blood PNG encoder (zlib stored blocks, Adler-32, IEEE CRC-32) — zero dependencies.
+
+priv fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
+    let crc = crc_init
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u32..8u32 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+    }
+    crc
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, chunk_type: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(chunk_type)
+    out.push_bytes(payload)
+    let c = crc32_update(0xFFFF_FFFFu32, chunk_type)
+    c = crc32_update(c, payload)
+    out.push_u32_be(c ^ 0xFFFF_FFFFu32)
+}
+
+pub fn encode_png_rgba(rgba: [u32], width: u32, height: u32) -> Vec<u8> {
+    let w_u64 = width.to_u64()
+    let row_bytes = 1u64 + w_u64 * 4u64
+    let raw_len = row_bytes * height.to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(raw_len + 1024u64)
+    // PNG magic signature
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+
+    // IHDR chunk
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8) // bit depth
+    ihdr.push_byte(6u8) // color type RGBA
+    ihdr.push_byte(0u8) // compression deflate
+    ihdr.push_byte(0u8) // filter adaptive
+    ihdr.push_byte(0u8) // interlace none
+    push_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+
+    // Build zlib stream with uncompressed deflate blocks (max 65535 bytes each)
+    let z = std.bytes.Bytes.with_capacity(raw_len + (raw_len / 65535u64 + 1u64) * 5u64 + 16u64)
+    z.push_byte(0x78u8) // CMF: deflate, 32K window
+    z.push_byte(0x01u8) // FLG: no dict, check bits valid
+
+    // Prepare raw filtered scanlines (filter byte 0 = None)
+    let raw = std.bytes.Bytes.with_capacity(raw_len)
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+
+    for y in 0u32..height {
+        raw.push_byte(0u8)
+        s2 = (s2 + s1) % 65521u32
+        let row_off = y.to_u64() * w_u64
+        for x in 0u32..width {
+            let px = rgba[row_off + x.to_u64()]
+            let r = (px & 0xFFu32).to_u8()
+            let g = ((px >> 8u32) & 0xFFu32).to_u8()
+            let b = ((px >> 16u32) & 0xFFu32).to_u8()
+            let a = ((px >> 24u32) & 0xFFu32).to_u8()
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+            raw.push_byte(a)
+
+            s1 = (s1 + r.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            s1 = (s1 + g.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            s1 = (s1 + b.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            s1 = (s1 + a.to_u32()) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+        }
+    }
+
+    let raw_view = raw.view_of()
+    let pos: u64 = 0u64
+    let max_blk: u64 = 65535u64
+    while pos < raw_len {
+        let rem = raw_len - pos
+        let blk = if rem > max_blk { max_blk } else { rem }
+        let is_final = pos + blk >= raw_len
+        let bfinal: u8 = if is_final { 1u8 } else { 0u8 }
+        z.push_byte(bfinal)
+        let len16 = blk.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        z.push_u16_le(len16)
+        z.push_u16_le(nlen16)
+        z.push_bytes(raw_view[pos..pos + blk])
+        pos = pos + blk
+    }
+
+    // Adler-32 trailer
+    let adler = (s2 << 16u32) | s1
+    z.push_u32_be(adler)
+    push_chunk(mut out, [73u8, 68u8, 65u8, 84u8], z.view_of())
+
+    // IEND chunk
+    push_chunk(mut out, [73u8, 69u8, 78u8, 68u8], [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_rgba_as_rgb24(rgba: [u32], mut rgb_out: std.bytes.Bytes) {
+    rgb_out.clear()
+    for i in 0..rgba.len() {
+        let px = rgba[i]
+        rgb_out.push_byte((px & 0xFFu32).to_u8())
+        rgb_out.push_byte(((px >> 8u32) & 0xFFu32).to_u8())
+        rgb_out.push_byte(((px >> 16u32) & 0xFFu32).to_u8())
+    }
+}

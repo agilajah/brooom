@@ -1,0 +1,346 @@
+namespace brooom
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Vec4 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+// Column-major 4x4 matrix (64 bytes, fits Copy limit).
+@derive(Copy)
+pub struct Mat4 {
+    pub m0: f32 = 1.0
+    pub m1: f32 = 0.0
+    pub m2: f32 = 0.0
+    pub m3: f32 = 0.0
+    pub m4: f32 = 0.0
+    pub m5: f32 = 1.0
+    pub m6: f32 = 0.0
+    pub m7: f32 = 0.0
+    pub m8: f32 = 0.0
+    pub m9: f32 = 0.0
+    pub m10: f32 = 1.0
+    pub m11: f32 = 0.0
+    pub m12: f32 = 0.0
+    pub m13: f32 = 0.0
+    pub m14: f32 = 0.0
+    pub m15: f32 = 1.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.mul_v(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.len_sq(a: Vec3) -> f32 {
+    Vec3.dot(a, a)
+}
+
+pub fn Vec3.len(a: Vec3) -> f32 {
+    std.f32.sqrt(Vec3.len_sq(a))
+}
+
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let l = Vec3.len(a)
+    if l > 1.0e-7 {
+        let inv = 1.0 / l
+        Vec3.scale(a, inv)
+    } else {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+}
+
+pub fn Vec3.reflect(i: Vec3, n: Vec3) -> Vec3 {
+    let d = 2.0 * Vec3.dot(i, n)
+    Vec3.sub(i, Vec3.scale(n, d))
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x, y, z, w }
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {}
+}
+
+pub fn Mat4.translate(x: f32, y: f32, z: f32) -> Mat4 {
+    Mat4 { m12: x, m13: y, m14: z }
+}
+
+pub fn Mat4.scale(sx: f32, sy: f32, sz: f32) -> Mat4 {
+    Mat4 { m0: sx, m5: sy, m10: sz }
+}
+
+pub fn Mat4.rotate_x(rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(rad)
+    Mat4 {
+        m5: c
+        m6: s
+        m9: -s
+        m10: c
+    }
+}
+
+pub fn Mat4.rotate_y(rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(rad)
+    Mat4 {
+        m0: c
+        m2: -s
+        m8: s
+        m10: c
+    }
+}
+
+pub fn Mat4.rotate_z(rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(rad)
+    Mat4 {
+        m0: c
+        m1: s
+        m4: -s
+        m5: c
+    }
+}
+
+pub fn Mat4.perspective(fovy_rad: f32, aspect: f32, znear: f32, zfar: f32) -> Mat4 {
+    let half = fovy_rad * 0.5
+    let (s, c) = std.f32.sin_cos(half)
+    let f = c / s
+    let inv_nf = 1.0 / (znear - zfar)
+    Mat4 {
+        m0: f / aspect
+        m5: f
+        m10: zfar * inv_nf
+        m11: -1.0
+        m14: (zfar * znear) * inv_nf
+        m15: 0.0
+    }
+}
+
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = Vec3.normalize(Vec3.sub(target, eye))
+    let s = Vec3.normalize(Vec3.cross(f, up))
+    let u = Vec3.cross(s, f)
+    Mat4 {
+        m0: s.x
+        m1: u.x
+        m2: -f.x
+        m3: 0.0
+        m4: s.y
+        m5: u.y
+        m6: -f.y
+        m7: 0.0
+        m8: s.z
+        m9: u.z
+        m10: -f.z
+        m11: 0.0
+        m12: -Vec3.dot(s, eye)
+        m13: -Vec3.dot(u, eye)
+        m14: Vec3.dot(f, eye)
+        m15: 1.0
+    }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let c0 = Mat4.transform_vec4(a, Vec4.new(b.m0, b.m1, b.m2, b.m3))
+    let c1 = Mat4.transform_vec4(a, Vec4.new(b.m4, b.m5, b.m6, b.m7))
+    let c2 = Mat4.transform_vec4(a, Vec4.new(b.m8, b.m9, b.m10, b.m11))
+    let c3 = Mat4.transform_vec4(a, Vec4.new(b.m12, b.m13, b.m14, b.m15))
+    Mat4 {
+        m0: c0.x, m1: c0.y, m2: c0.z, m3: c0.w
+        m4: c1.x, m5: c1.y, m6: c1.z, m7: c1.w
+        m8: c2.x, m9: c2.y, m10: c2.z, m11: c2.w
+        m12: c3.x, m13: c3.y, m14: c3.z, m15: c3.w
+    }
+}
+
+pub fn Mat4.transform_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: m.m0 * v.x + m.m4 * v.y + m.m8 * v.z + m.m12 * v.w
+        y: m.m1 * v.x + m.m5 * v.y + m.m9 * v.z + m.m13 * v.w
+        z: m.m2 * v.x + m.m6 * v.y + m.m10 * v.z + m.m14 * v.w
+        w: m.m3 * v.x + m.m7 * v.y + m.m11 * v.z + m.m15 * v.w
+    }
+}
+
+pub fn Mat4.transform_pos(m: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m0 * p.x + m.m4 * p.y + m.m8 * p.z + m.m12
+        y: m.m1 * p.x + m.m5 * p.y + m.m9 * p.z + m.m13
+        z: m.m2 * p.x + m.m6 * p.y + m.m10 * p.z + m.m14
+    }
+}
+
+pub fn Mat4.transform_dir(m: Mat4, d: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m0 * d.x + m.m4 * d.y + m.m8 * d.z
+        y: m.m1 * d.x + m.m5 * d.y + m.m9 * d.z
+        z: m.m2 * d.x + m.m6 * d.y + m.m10 * d.z
+    }
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn aces_tonemap(x: f32) -> f32 {
+    let v = if x < 0.0 { 0.0 } else { x }
+    let num = v * (2.51 * v + 0.03)
+    let den = v * (2.43 * v + 0.59) + 0.14
+    clamp_f32(num / den, 0.0, 1.0)
+}
+
+@inline
+pub fn fast_exp_neg(x: f32) -> f32 {
+    // Smooth rational approximation for exp(-x), x >= 0 (zero transcendental expf!).
+    if x >= 14.0 {
+        0.0
+    } else {
+        let x2 = x * x
+        1.0 / (1.0 + x + 0.5 * x2 + 0.16666667 * x2 * x)
+    }
+}
+
+@inline
+pub fn pow3_f32(x: f32) -> f32 { x * x * x }
+
+@inline
+pub fn pow4_f32(x: f32) -> f32 {
+    let x2 = x * x
+    x2 * x2
+}
+
+@inline
+pub fn pow64_f32(x: f32) -> f32 {
+    let p = x * x
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p * p
+}
+
+@inline
+pub fn pow96_f32(x: f32) -> f32 {
+    let p2 = x * x
+    let p4 = p2 * p2
+    let p8 = p4 * p4
+    let p16 = p8 * p8
+    let p32 = p16 * p16
+    p32 * p32 * p32
+}
+
+@inline
+pub fn pow128_f32(x: f32) -> f32 {
+    let p = x * x
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p * p
+}
+
+@inline
+pub fn linear_to_srgb_u8(x: f32) -> u8 {
+    // Fast 3-sqrt sRGB curve (< 0.001 max error, zero powf!).
+    let c = clamp_f32(x, 0.0, 1.0)
+    let s1 = std.f32.sqrt(c)
+    let s2 = std.f32.sqrt(s1)
+    let s3 = std.f32.sqrt(s2)
+    let s = 0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3
+    let scaled = clamp_f32(s * 255.0 + 0.5, 0.0, 255.0)
+    scaled.to_u8()
+}
+
+@inline
+pub fn aces_srgb_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let c = std.simd.f32x4.max(v, zero)
+    let num = std.simd.f32x4.mul(c, std.simd.f32x4.fma(c, std.simd.f32x4.splat(2.51), std.simd.f32x4.splat(0.03)))
+    let den = std.simd.f32x4.fma(c, std.simd.f32x4.fma(c, std.simd.f32x4.splat(2.43), std.simd.f32x4.splat(0.59)), std.simd.f32x4.splat(0.14))
+    let tm = std.simd.f32x4.min(std.simd.f32x4.div(num, den), one)
+    let s1 = std.simd.f32x4.sqrt(tm)
+    let s2 = std.simd.f32x4.sqrt(s1)
+    let s3 = std.simd.f32x4.sqrt(s2)
+    let s = std.simd.f32x4.fma(
+        s3, std.simd.f32x4.splat(-0.368262736),
+        std.simd.f32x4.fma(s2, std.simd.f32x4.splat(0.783140355), std.simd.f32x4.mul(s1, std.simd.f32x4.splat(0.585122381))),
+    )
+    let scaled = std.simd.f32x4.clamp(std.simd.f32x4.fma(s, std.simd.f32x4.splat(255.0), std.simd.f32x4.splat(0.5)), 0.0, 255.0)
+    std.simd.f32x4.to_u32(scaled)
+}
+
+pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+pub fn unpack_r(px: u32) -> u8 { (px & 0xFFu32).to_u8() }
+pub fn unpack_g(px: u32) -> u8 { ((px >> 8u32) & 0xFFu32).to_u8() }
+pub fn unpack_b(px: u32) -> u8 { ((px >> 16u32) & 0xFFu32).to_u8() }
+pub fn unpack_a(px: u32) -> u8 { ((px >> 24u32) & 0xFFu32).to_u8() }
+
+pub fn blend_pixel_over(dst: u32, r: u8, g: u8, b: u8, alpha_255: u32) -> u32 {
+    let inv = 255u32 - alpha_255
+    let dr = (dst & 0xFFu32)
+    let dg = ((dst >> 8u32) & 0xFFu32)
+    let db = ((dst >> 16u32) & 0xFFu32)
+    let nr = (dr * inv + r.to_u32() * alpha_255) / 255u32
+    let ng = (dg * inv + g.to_u32() * alpha_255) / 255u32
+    let nb = (db * inv + b.to_u32() * alpha_255) / 255u32
+    pack_rgba8(nr.to_u8(), ng.to_u8(), nb.to_u8(), 255u8)
+}

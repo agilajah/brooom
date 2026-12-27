@@ -1,0 +1,6 @@
+Package {
+    name: "brooom"
+    ffi: Ffi {
+        symbols: ["brooom_wasm_*"]
+    }
+}

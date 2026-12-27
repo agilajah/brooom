@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BROOOM — Pure-Blood Wasm SIMD128 Software Vulkan Demo</title>
+<style>
+  :root {
+    --bg: #080912;
+    --panel: rgba(10, 13, 24, 0.80);
+    --border: rgba(145, 175, 225, 0.22);
+    --accent: #ff3e60;
+    --cyan: #38e0ff;
+    --gold: #ffb248;
+    --text: #f4f7fc;
+    --muted: #93a7c7;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: radial-gradient(circle at 50% 42%, #1a1228 0%, var(--bg) 72%);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+  }
+  .stage { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  canvas {
+    width: min(100vw, 177.77vh); height: min(100vh, 56.25vw);
+    cursor: grab; touch-action: none; display: block;
+    box-shadow: 0 30px 90px rgba(0,0,0,0.65);
+  }
+  canvas:active { cursor: grabbing; }
+  .pill {
+    position: fixed; background: var(--panel);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    padding: 10px 14px; border-radius: 6px; font-size: 12px; line-height: 1.45;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+  }
+  .top-left { top: 18px; left: 18px; }
+  .top-left h1 { font-size: 17px; letter-spacing: 0.08em; margin-bottom: 2px; }
+  .top-left .sub { color: var(--cyan); font-size: 11px; letter-spacing: 0.06em; }
+  .top-right { top: 18px; right: 18px; border-left-color: var(--cyan); text-align: right; }
+  .top-right .fps { font-size: 18px; font-weight: 700; }
+  .top-right .meta { color: var(--muted); font-size: 11px; }
+  .controls {
+    bottom: 18px; left: 50%; transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
+    border-left-color: var(--gold); max-width: calc(100vw - 36px);
+  }
+  button, select {
+    background: rgba(255,255,255,0.06); color: var(--text);
+    border: 1px solid rgba(255,255,255,0.16); padding: 6px 11px; border-radius: 4px;
+    font: inherit; font-size: 11px; cursor: pointer; letter-spacing: 0.04em;
+  }
+  button:hover, select:hover { background: rgba(255,255,255,0.13); }
+  button.active { background: rgba(56, 224, 255, 0.18); border-color: var(--cyan); color: #fff; }
+  button.accent.active { background: rgba(255, 62, 96, 0.22); border-color: var(--accent); }
+  input[type="range"] { width: 96px; accent-color: var(--cyan); }
+  .hint {
+    bottom: 72px; left: 50%; transform: translateX(-50%); position: fixed;
+    font-size: 11px; color: var(--muted); letter-spacing: 0.05em; pointer-events: none;
+  }
+  .loading {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; background: var(--bg); gap: 10px; z-index: 10;
+  }
+  .loading.hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="loading" id="loading">
+  <div style="font-size:18px;letter-spacing:.12em;">BROOOM</div>
+  <div style="font-size:12px;color:#38e0ff;">Loading Blood Wasm SIMD128 software renderer…</div>
+</div>
+
+<div class="stage"><canvas id="cv" width="640" height="360"></canvas></div>
+
+<div class="pill top-left">
+  <h1>BROOOM</h1>
+  <div class="sub" id="subline">WASM SIMD128 · BLOOD 0.0.19 · 0 UNSAFE</div>
+</div>
+
+<div class="pill top-right">
+  <div class="fps" id="fps">-- FPS</div>
+  <div class="meta" id="meta">-- ms · -- tris · -- KB wasm</div>
+</div>
+
+<div class="hint">DRAG TO ORBIT · SCROLL TO ZOOM · KEYS 1–4 SWITCH PASS</div>
+
+<div class="pill controls">
+  <button class="accent active" data-mode="0">1 PBR + BLOOM</button>
+  <button data-mode="3">2 4-PASS</button>
+  <button data-mode="1">3 HEATMAP</button>
+  <button data-mode="2">4 SPIR-V VM</button>
+  <input type="range" id="split" min="0" max="100" value="50" style="display:none;" />
+  <button id="bloomBtn" class="active">BLOOM</button>
+  <button id="pauseBtn">PAUSE</button>
+  <select id="resSel">
+    <option value="480x270">480×270</option>
+    <option value="640x360" selected>640×360</option>
+    <option value="800x450">800×450</option>
+    <option value="960x540">960×540</option>
+  </select>
+</div>
+
+<script>
+(async () => {
+  const loading = document.getElementById('loading');
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const fpsEl = document.getElementById('fps');
+  const metaEl = document.getElementById('meta');
+  const subEl = document.getElementById('subline');
+  const splitEl = document.getElementById('split');
+  const bloomBtn = document.getElementById('bloomBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const resSel = document.getElementById('resSel');
+  const modeBtns = [...document.querySelectorAll('button[data-mode]')];
+
+  let resp;
+  try {
+    resp = await fetch('brooom.wasm');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  } catch (err) {
+    loading.innerHTML = `<div style="color:#ff3e60">Failed to load brooom.wasm (${err.message})</div><div style="font-size:11px;color:#93a7c7">Serve this folder over HTTP (e.g. python3 -m http.server)</div>`;
+    return;
+  }
+  const bytes = await resp.arrayBuffer();
+  const wasmKB = (bytes.byteLength / 1024).toFixed(1);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const ex = instance.exports;
+  if (typeof ex.__wasm_call_ctors === 'function') ex.__wasm_call_ctors();
+
+  let W = 640, H = 360, fbPtr = 0, fbBytes = 0;
+  function allocFb(w, h) {
+    if (fbPtr) ex.blood_free(fbPtr, fbBytes);
+    W = w; H = h; cv.width = W; cv.height = H;
+    fbBytes = W * H * 4;
+    fbPtr = ex.blood_alloc(fbBytes, 16) >>> 0;
+  }
+  allocFb(W, H);
+
+  let mode = 0, bloomOn = 1, paused = false;
+  let yaw = 0.35, pitch = 0.24, dist = 7.2, velYaw = 0, velPitch = 0;
+  let dragging = false, lastX = 0, lastY = 0, simTime = 0.65;
+  let lastNow = performance.now(), smoothMs = 16;
+
+  function setMode(m) {
+    mode = m;
+    modeBtns.forEach(b => b.classList.toggle('active', Number(b.dataset.mode) === m));
+    splitEl.style.display = (m === 1) ? 'inline-block' : 'none';
+    const labels = {
+      0: 'WASM SIMD128 · HDRI CHROME · PLANAR REFL',
+      1: 'WASM SIMD128 · 32×32 SUPER-TILE HEATMAP',
+      2: 'WASM SIMD128 · SPIR-V 1.3 SHADER VM',
+      3: 'WASM SIMD128 · PBR / WIRE / NORMALS / DEPTH'
+    };
+    subEl.textContent = labels[m] || labels[0];
+  }
+  modeBtns.forEach(b => b.addEventListener('click', () => setMode(Number(b.dataset.mode))));
+  bloomBtn.addEventListener('click', () => { bloomOn = bloomOn ? 0 : 1; bloomBtn.classList.toggle('active', !!bloomOn); });
+  pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'PLAY' : 'PAUSE'; pauseBtn.classList.toggle('active', paused); });
+  resSel.addEventListener('change', () => { const [rw, rh] = resSel.value.split('x').map(Number); allocFb(rw, rh); });
+
+  window.addEventListener('keydown', e => {
+    if (e.key === '1') setMode(0);
+    else if (e.key === '2') setMode(3);
+    else if (e.key === '3') setMode(1);
+    else if (e.key === '4') setMode(2);
+    else if (e.key === ' ') pauseBtn.click();
+  });
+  cv.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    velYaw = -dx * 0.008; velPitch = dy * 0.006;
+    yaw += velYaw; pitch = Math.max(-0.1, Math.min(1.1, pitch + velPitch));
+  });
+  cv.addEventListener('pointerup', () => { dragging = false; });
+  cv.addEventListener('wheel', e => { e.preventDefault(); dist = Math.max(4.0, Math.min(12.5, dist + e.deltaY * 0.005)); }, { passive: false });
+
+  loading.classList.add('hidden');
+  function frame(now) {
+    const dt = Math.min(0.05, (now - lastNow) / 1000);
+    lastNow = now;
+    if (!paused) {
+      simTime += dt;
+      if (!dragging) { yaw += velYaw + dt * 0.25; pitch = Math.max(-0.1, Math.min(1.1, pitch + velPitch)); velYaw *= 0.92; velPitch *= 0.92; }
+    }
+    const splitX = (mode === 1) ? (Number(splitEl.value) / 100) * W : -1.0;
+    const t0 = performance.now();
+    const tris = ex.brooom_wasm_render(W, H, simTime, yaw, pitch, dist, mode, splitX, bloomOn, fbPtr, W * H) >>> 0;
+    const ms = performance.now() - t0;
+    smoothMs = smoothMs * 0.85 + ms * 0.15;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(ex.memory.buffer, fbPtr, fbBytes), W, H), 0, 0);
+    fpsEl.textContent = `${(smoothMs > 0.1 ? 1000 / smoothMs : 0).toFixed(1)} FPS`;
+    metaEl.textContent = `${smoothMs.toFixed(1)} ms · ${tris} tris · ${wasmKB} KB wasm`;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

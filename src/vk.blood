@@ -1,0 +1,102 @@
+namespace brooom
+
+// Vulkan 1.4 constants matching Khronos vulkan_core.h
+pub const VK_API_VERSION_1_4: u32 = (1u32 << 22u32) | (4u32 << 12u32)
+pub const VK_SUCCESS: i32 = 0i32
+pub const VK_ERROR_OUT_OF_HOST_MEMORY: i32 = -2i32
+pub const VK_ERROR_INITIALIZATION_FAILED: i32 = -3i32
+pub const VK_ERROR_DEVICE_LOST: i32 = -4i32
+pub const VK_ERROR_INVALID_SHADER_NV: i32 = -1000012000i32
+
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37u32
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126u32
+pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3u32
+
+pub const SHADE_STUDIO_SIMD: u32 = 0u32
+pub const SHADE_HEATMAP_SPLIT: u32 = 1u32
+pub const SHADE_SPIRV_VM: u32 = 2u32
+pub const SHADE_PASSES_SPLIT: u32 = 3u32
+
+pub const FLOOR_Y: f32 = -2.42
+
+// Default BROOOM heap cap (256 MiB logical budget for bounded allocations).
+pub const DEFAULT_BUDGET_BYTES: u64 = 268435456u64
+
+// Generational object handle mirroring Google vrooom-vk's GenHandle.
+@derive(Copy, Eq)
+pub struct GenHandle {
+    pub index: u32 = 0u32
+    pub generation: u32 = 0u32
+}
+
+pub fn GenHandle.null() -> GenHandle {
+    GenHandle { index: 0u32, generation: 0u32 }
+}
+
+pub fn GenHandle.is_null(h: GenHandle) -> bool {
+    h.generation == 0u32
+}
+
+pub fn GenHandle.pack_u64(h: GenHandle) -> u64 {
+    h.index.to_u64() | (h.generation.to_u64() << 32u64)
+}
+
+pub fn GenHandle.unpack_u64(raw: u64) -> GenHandle {
+    GenHandle {
+        index: (raw & 0xFFFF_FFFFu64).to_u32()
+        generation: (raw >> 32u64).to_u32()
+    }
+}
+
+// Bounded memory budget enforcing "No OOM in BROOOM":
+// allocations beyond cap_bytes cleanly return VK_ERROR_OUT_OF_HOST_MEMORY.
+@derive(Copy)
+pub struct MemoryBudget {
+    pub cap_bytes: u64 = DEFAULT_BUDGET_BYTES
+    pub used_bytes: u64 = 0u64
+    pub peak_bytes: u64 = 0u64
+    pub alloc_count: u64 = 0u64
+    pub rejected_oom_count: u64 = 0u64
+}
+
+pub fn MemoryBudget.new(cap_bytes: u64) -> MemoryBudget {
+    MemoryBudget { cap_bytes }
+}
+
+pub fn MemoryBudget.try_alloc(mut b: MemoryBudget, bytes: u64) -> i32 {
+    if bytes > b.cap_bytes {
+        b.rejected_oom_count = b.rejected_oom_count + 1u64
+        return VK_ERROR_OUT_OF_HOST_MEMORY
+    }
+    if b.used_bytes > b.cap_bytes - bytes {
+        b.rejected_oom_count = b.rejected_oom_count + 1u64
+        return VK_ERROR_OUT_OF_HOST_MEMORY
+    }
+    b.used_bytes = b.used_bytes + bytes
+    if b.used_bytes > b.peak_bytes {
+        b.peak_bytes = b.used_bytes
+    }
+    b.alloc_count = b.alloc_count + 1u64
+    VK_SUCCESS
+}
+
+pub fn MemoryBudget.free(mut b: MemoryBudget, bytes: u64) {
+    if bytes >= b.used_bytes {
+        b.used_bytes = 0u64
+    } else {
+        b.used_bytes = b.used_bytes - bytes
+    }
+}
+
+@derive(Copy)
+pub struct FrameStats {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub tri_input: u32 = 0u32
+    pub tri_visible: u32 = 0u32
+    pub active_tiles: u32 = 0u32
+    pub total_tiles: u32 = 0u32
+    pub worker_threads: u32 = 1u32
+    pub render_ns: u64 = 0u64
+    pub hot_allocs: u64 = 0u64
+}

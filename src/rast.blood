@@ -1,0 +1,1026 @@
+namespace brooom
+
+pub const TILE_SIZE: u32 = 32u32
+pub const TILE_PIXELS: u64 = 1024u64
+
+@derive(Copy)
+pub struct Vertex {
+    pub pos: Vec3 = Vec3 {}
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub uv: Vec2 = Vec2 {}
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub material: u32 = 0u32
+}
+
+// Pre-setup triangle ready for wide-wave 4-lane SIMD rasterization.
+pub struct TriSetup {
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    pub z0: f32 = 0.0
+    pub inv_w0: f32 = 1.0
+    pub z1: f32 = 0.0
+    pub inv_w1: f32 = 1.0
+    pub z2: f32 = 0.0
+    pub inv_w2: f32 = 1.0
+
+    // Edge equations: e_i(x, y) = dx_i * x + dy_i * y + c_i >= 0 inside
+    pub e0_dx: f32 = 0.0
+    pub e0_dy: f32 = 0.0
+    pub e0_c: f32 = 0.0
+    pub e1_dx: f32 = 0.0
+    pub e1_dy: f32 = 0.0
+    pub e1_c: f32 = 0.0
+    pub e2_dx: f32 = 0.0
+    pub e2_dy: f32 = 0.0
+    pub e2_c: f32 = 0.0
+    pub inv_area: f32 = 1.0
+
+    // Screen-space integer bounding box (inclusive min, exclusive max)
+    pub min_x: u32 = 0u32
+    pub max_x: u32 = 0u32
+    pub min_y: u32 = 0u32
+    pub max_y: u32 = 0u32
+
+    // Perspective-divided attributes (attr * inv_w)
+    pub n0: Vec3 = Vec3 {}
+    pub n1: Vec3 = Vec3 {}
+    pub n2: Vec3 = Vec3 {}
+    pub wp0: Vec3 = Vec3 {}
+    pub wp1: Vec3 = Vec3 {}
+    pub wp2: Vec3 = Vec3 {}
+    pub c0: Vec3 = Vec3 {}
+    pub c1: Vec3 = Vec3 {}
+    pub c2: Vec3 = Vec3 {}
+    pub uv0: Vec2 = Vec2 {}
+    pub uv1: Vec2 = Vec2 {}
+    pub uv2: Vec2 = Vec2 {}
+    pub material: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct FrameParams {
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub shade_mode: u32 = SHADE_STUDIO_SIMD
+    pub eye: Vec3 = Vec3 { x: 0.0, y: 1.5, z: 6.5 }
+    pub key_light: Vec3 = Vec3 { x: 0.58, y: 0.72, z: 0.39 }
+    pub rim_light: Vec3 = Vec3 { x: -0.78, y: 0.28, z: -0.56 }
+    pub time_s: f32 = 0.0
+    pub heatmap_split_x: f32 = -1.0
+    pub clear_rgba: u32 = 0xFF0A0912u32
+}
+
+pub fn setup_triangles(
+    verts: [Vertex],
+    indices: [u32],
+    vp: Mat4,
+    model: Mat4,
+    width: u32,
+    height: u32,
+    mut out_tris: Vec<TriSetup>,
+) {
+    let mvp = Mat4.mul(vp, model)
+    out_tris.clear()
+    let fw = width.to_f32()
+    let fh = height.to_f32()
+    let half_w = fw * 0.5
+    let half_h = fh * 0.5
+    let max_wf = (width - 1u32).to_f32()
+    let max_hf = (height - 1u32).to_f32()
+    let tri_count = indices.len() / 3u64
+
+    for t in 0..tri_count {
+        let base = t * 3u64
+        let v0 = verts[indices[base].to_u64()]
+        let v1 = verts[indices[base + 1u64].to_u64()]
+        let v2 = verts[indices[base + 2u64].to_u64()]
+
+        // Reactor vertices are pre-transformed in world space when model is identity.
+        let base_mat = v0.material & 15u32
+        let clip_mat = if base_mat == 2u32 { vp } else { mvp }
+        let p0 = Mat4.transform_vec4(clip_mat, Vec4.new(v0.pos.x, v0.pos.y, v0.pos.z, 1.0))
+        let p1 = Mat4.transform_vec4(clip_mat, Vec4.new(v1.pos.x, v1.pos.y, v1.pos.z, 1.0))
+        let p2 = Mat4.transform_vec4(clip_mat, Vec4.new(v2.pos.x, v2.pos.y, v2.pos.z, 1.0))
+
+        // Near-plane guard
+        if p0.w <= 0.18 || p1.w <= 0.18 || p2.w <= 0.18 {
+            continue
+        }
+
+        let iw0 = 1.0 / p0.w
+        let iw1 = 1.0 / p1.w
+        let iw2 = 1.0 / p2.w
+
+        let ndc_z0 = p0.z * iw0
+        let ndc_z1 = p1.z * iw1
+        let ndc_z2 = p2.z * iw2
+        if ndc_z0 < 0.0 && ndc_z1 < 0.0 && ndc_z2 < 0.0 { continue }
+        if ndc_z0 > 1.0 && ndc_z1 > 1.0 && ndc_z2 > 1.0 { continue }
+
+        let sx0 = (p0.x * iw0 + 1.0) * half_w
+        let sy0 = (1.0 - p0.y * iw0) * half_h
+        // Swap v1/v2 for Y-down screen space so standard 3D CCW front faces have positive area.
+        let sx1 = (p2.x * iw2 + 1.0) * half_w
+        let sy1 = (1.0 - p2.y * iw2) * half_h
+        let sx2 = (p1.x * iw1 + 1.0) * half_w
+        let sy2 = (1.0 - p1.y * iw1) * half_h
+
+        let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+        if area <= 0.0001 {
+            continue
+        }
+
+        let fminx = clamp_f32(std.f32.min(sx0, std.f32.min(sx1, sx2)), 0.0, max_wf)
+        let fmaxx = clamp_f32(std.f32.max(sx0, std.f32.max(sx1, sx2)), 0.0, max_wf)
+        let fminy = clamp_f32(std.f32.min(sy0, std.f32.min(sy1, sy2)), 0.0, max_hf)
+        let fmaxy = clamp_f32(std.f32.max(sy0, std.f32.max(sy1, sy2)), 0.0, max_hf)
+
+        if fmaxx < 0.0 || fmaxy < 0.0 || fminx >= fw || fminy >= fh {
+            continue
+        }
+
+        let min_x = std.f32.floor(fminx).to_u32()
+        let min_y = std.f32.floor(fminy).to_u32()
+        let max_x_raw = std.f32.ceil(fmaxx).to_u32() + 1u32
+        let max_y_raw = std.f32.ceil(fmaxy).to_u32() + 1u32
+        let max_x = if max_x_raw > width { width } else { max_x_raw }
+        let max_y = if max_y_raw > height { height } else { max_y_raw }
+        if max_x <= min_x || max_y <= min_y {
+            continue
+        }
+
+        let e0_dx = sy1 - sy2
+        let e0_dy = sx2 - sx1
+        let e0_c = sx1 * sy2 - sx2 * sy1
+
+        let e1_dx = sy2 - sy0
+        let e1_dy = sx0 - sx2
+        let e1_c = sx2 * sy0 - sx0 * sy2
+
+        let e2_dx = sy0 - sy1
+        let e2_dy = sx1 - sx0
+        let e2_c = sx0 * sy1 - sx1 * sy0
+
+        let m_mat = if base_mat == 2u32 { Mat4.identity() } else { model }
+        let wp0_raw = Mat4.transform_pos(m_mat, v0.pos)
+        let wp1_raw = Mat4.transform_pos(m_mat, v1.pos)
+        let wp2_raw = Mat4.transform_pos(m_mat, v2.pos)
+
+        let wn0 = Vec3.normalize(Mat4.transform_dir(m_mat, v0.normal))
+        let wn1 = Vec3.normalize(Mat4.transform_dir(m_mat, v1.normal))
+        let wn2 = Vec3.normalize(Mat4.transform_dir(m_mat, v2.normal))
+
+        out_tris.push(TriSetup {
+            x0: sx0, y0: sy0, z0: ndc_z0, inv_w0: iw0
+            z1: ndc_z2, inv_w1: iw2
+            z2: ndc_z1, inv_w2: iw1
+            e0_dx, e0_dy, e0_c
+            e1_dx, e1_dy, e1_c
+            e2_dx, e2_dy, e2_c
+            inv_area: 1.0 / area
+            min_x, max_x, min_y, max_y
+            n0: Vec3.scale(wn0, iw0)
+            n1: Vec3.scale(wn2, iw2)
+            n2: Vec3.scale(wn1, iw1)
+            wp0: Vec3.scale(wp0_raw, iw0)
+            wp1: Vec3.scale(wp2_raw, iw2)
+            wp2: Vec3.scale(wp1_raw, iw1)
+            c0: Vec3.scale(v0.color, iw0)
+            c1: Vec3.scale(v2.color, iw2)
+            c2: Vec3.scale(v1.color, iw1)
+            uv0: Vec2.new(v0.uv.x * iw0, v0.uv.y * iw0)
+            uv1: Vec2.new(v2.uv.x * iw2, v2.uv.y * iw2)
+            uv2: Vec2.new(v1.uv.x * iw1, v1.uv.y * iw1)
+            material: v0.material
+        })
+    }
+}
+
+// Neon distinct worker palettes for the live Super-Tile Heatmap mode.
+pub fn worker_tint_rgb(worker_id: u32) -> Vec3 {
+    let slot = worker_id % 8u32
+    match slot {
+        0u32 => Vec3.new(1.0, 0.24, 0.36)   // crimson
+        1u32 => Vec3.new(0.14, 0.85, 0.96)  // electric cyan
+        2u32 => Vec3.new(1.0, 0.68, 0.14)   // amber gold
+        3u32 => Vec3.new(0.45, 0.94, 0.42)  // neon mint
+        4u32 => Vec3.new(0.68, 0.40, 1.0)   // violet
+        5u32 => Vec3.new(1.0, 0.42, 0.72)   // magenta
+        6u32 => Vec3.new(0.26, 0.62, 1.0)   // cobalt
+        _ => Vec3.new(0.96, 0.90, 0.28)     // laser lime
+    }
+}
+
+// Procedural HDRI studio reflection map for liquid chrome, titanium & gold!
+priv fn sample_studio_env(dir: Vec3) -> Vec3 {
+    let d = Vec3.normalize(dir)
+    // Deep indigo-obsidian studio sky + faint crimson horizon band
+    let horizon = fast_exp_neg(std.f32.abs(d.y) * 5.2)
+    let r = 0.025 + horizon * 0.16
+    let g = 0.032 + horizon * 0.055
+    let b = 0.068 + horizon * 0.14
+
+    // Overhead cool-white softbox strip
+    if d.y > 0.56 {
+        let sx = clamp_f32(1.0 - std.f32.abs(d.x) * 2.2, 0.0, 1.0)
+        let sy = clamp_f32((d.y - 0.56) * 4.5, 0.0, 1.0)
+        let box_i = sx * sy * 2.2
+        r = r + box_i * 0.94
+        g = g + box_i * 0.97
+        b = b + box_i * 1.08
+    }
+
+    // Warm amber-gold key light strip on the right
+    if d.x > 0.45 {
+        let sy = clamp_f32(1.0 - std.f32.abs(d.y - 0.24) * 3.1, 0.0, 1.0)
+        let sz = clamp_f32(1.0 - std.f32.abs(d.z - 0.2) * 1.6, 0.0, 1.0)
+        let strip = sy * sz * (d.x - 0.45) * 4.2
+        r = r + strip * 1.25
+        g = g + strip * 0.72
+        b = b + strip * 0.28
+    }
+
+    // Electric cyan rim softbox strip on the left
+    if d.x < -0.42 {
+        let sy = clamp_f32(1.0 - std.f32.abs(d.y - 0.16) * 2.8, 0.0, 1.0)
+        let strip = sy * (-d.x - 0.42) * 4.0
+        r = r + strip * 0.16
+        g = g + strip * 0.88
+        b = b + strip * 1.28
+    }
+
+    Vec3.new(r, g, b)
+}
+
+// Background gradient + faint distant starfield/atmosphere — zero heap allocations.
+pub fn clear_tile_background(
+    mut color_tile: [u32],
+    mut depth_tile: [f32],
+    tile_x: u32,
+    tile_y: u32,
+    params: FrameParams,
+    worker_id: u32,
+    tile_tri_count: u32,
+) {
+    let ox = tile_x * TILE_SIZE
+    let oy = tile_y * TILE_SIZE
+    let fw = params.width.to_f32()
+    let fh = params.height.to_f32()
+    let wt = worker_tint_rgb(worker_id)
+    let heat_density = clamp_f32(tile_tri_count.to_f32() / 90.0, 0.0, 1.0)
+    let show_heat = params.shade_mode == SHADE_HEATMAP_SPLIT && params.heatmap_split_x >= 0.0
+    let is_passes = params.shade_mode == SHADE_PASSES_SPLIT
+
+    // Fast SIMD f32x4 clear path when no heatmap/pass overlay interferes!
+    if !show_heat && !is_passes {
+        let inv_w = 1.0 / fw
+        let inv_h = 1.0 / fh
+        let lane_x = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+        let ox_f = ox.to_f32()
+        let zero4 = std.simd.f32x4.splat(0.0)
+        let one4 = std.simd.f32x4.splat(1.0)
+        let half4 = std.simd.f32x4.splat(0.5)
+        let k125 = std.simd.f32x4.splat(1.25)
+        let k135 = std.simd.f32x4.splat(1.35)
+        let inv_w4 = std.simd.f32x4.splat(inv_w)
+        let alpha_mask = std.simd.u32x4.splat(0xFF00_0000u32)
+        let g8_shift = 8u32
+        let b16_shift = 16u32
+
+        for ly in 0..TILE_SIZE {
+            let py = oy + ly
+            if py >= params.height { continue }
+            let vy = py.to_f32() * inv_h
+            let row_off = (ly * TILE_SIZE).to_u64()
+            let dy = vy - 0.44
+            let dy2_22 = std.simd.f32x4.splat(dy * dy * 2.2)
+            let inv_vy = 1.0 - vy
+            let r_base4 = std.simd.f32x4.splat(0.008 + inv_vy * 0.008)
+            let g_base4 = std.simd.f32x4.splat(0.009 + inv_vy * 0.012)
+            let b_base4 = std.simd.f32x4.splat(0.022 + inv_vy * 0.024)
+
+            let lx: u32 = 0u32
+            while lx < TILE_SIZE {
+                let idx = row_off + lx.to_u64()
+                std.simd.f32x4.store_slice(one4, mut depth_tile, idx)
+
+                let px4 = std.simd.f32x4.add(std.simd.f32x4.splat(ox_f + lx.to_f32()), lane_x)
+                let vx4 = std.simd.f32x4.mul(px4, inv_w4)
+                let dx4 = std.simd.f32x4.sub(vx4, half4)
+                let dist2 = std.simd.f32x4.fma(std.simd.f32x4.mul(dx4, dx4), k125, dy2_22)
+                let glow = std.simd.f32x4.max(std.simd.f32x4.sub(one4, std.simd.f32x4.mul(dist2, k135)), zero4)
+
+                let r4 = std.simd.f32x4.fma(glow, std.simd.f32x4.splat(0.052), r_base4)
+                let g4 = std.simd.f32x4.fma(glow, std.simd.f32x4.splat(0.022), g_base4)
+                let b4 = std.simd.f32x4.fma(glow, std.simd.f32x4.splat(0.058), b_base4)
+
+                let r8 = std.simd.u32x4.to_array(aces_srgb_u32x4(r4))
+                let g8 = std.simd.u32x4.to_array(aces_srgb_u32x4(g4))
+                let b8 = std.simd.u32x4.to_array(aces_srgb_u32x4(b4))
+                let _am = alpha_mask
+
+                for lane in 0u64..4u64 {
+                    color_tile[idx + lane] = r8[lane] | (g8[lane] << g8_shift) | (b8[lane] << b16_shift) | 0xFF00_0000u32
+                }
+                lx = lx + 4u32
+            }
+        }
+        return
+    }
+
+    for ly in 0..TILE_SIZE {
+        let py = oy + ly
+        if py >= params.height { continue }
+        let vy = py.to_f32() / fh
+        let row_off = (ly * TILE_SIZE).to_u64()
+        let dy = vy - 0.44
+        let dy2 = dy * dy
+
+        for lx in 0..TILE_SIZE {
+            let px = ox + lx
+            if px >= params.width { continue }
+            let idx = row_off + lx.to_u64()
+            depth_tile[idx] = 1.0
+
+            let vx = px.to_f32() / fw
+            let dx = vx - 0.5
+            let dist2 = dx * dx * 1.25 + dy2 * 2.2
+            let glow = clamp_f32(1.0 - dist2 * 1.35, 0.0, 1.0)
+
+            // Rich obsidian studio dome with warm crimson core haze & cyan rim
+            let r = 0.008 + glow * 0.052 + (1.0 - vy) * 0.008
+            let g = 0.009 + glow * 0.022 + (1.0 - vy) * 0.012
+            let b = 0.022 + glow * 0.058 + (1.0 - vy) * 0.024
+
+            if params.shade_mode == SHADE_PASSES_SPLIT {
+                let norm_x = vx
+                if norm_x >= 0.25 && norm_x < 0.50 {
+                    // Wireframe dark blueprint backdrop
+                    r = 0.006; g = 0.014; b = 0.028
+                } else if norm_x >= 0.50 && norm_x < 0.75 {
+                    // Normals backdrop
+                    r = 0.012; g = 0.012; b = 0.024
+                } else if norm_x >= 0.75 {
+                    // Depth backdrop
+                    r = 0.006; g = 0.005; b = 0.016
+                }
+            }
+
+            if show_heat && px.to_f32() >= params.heatmap_split_x {
+                let tint = 0.06 + heat_density * 0.26
+                r = r * 0.45 + wt.x * tint
+                g = g * 0.45 + wt.y * tint
+                b = b * 0.45 + wt.z * tint
+                if lx == 0u32 || ly == 0u32 {
+                    let edge_a = if tile_tri_count > 0u32 { 0.45 } else { 0.14 }
+                    r = r + wt.x * edge_a
+                    g = g + wt.y * edge_a
+                    b = b + wt.z * edge_a
+                }
+            }
+
+            let pr = linear_to_srgb_u8(aces_tonemap(r))
+            let pg = linear_to_srgb_u8(aces_tonemap(g))
+            let pb = linear_to_srgb_u8(aces_tonemap(b))
+            color_tile[idx] = pack_rgba8(pr, pg, pb, 255u8)
+        }
+    }
+}
+
+// Upgraded PBR shader with procedural HDRI chrome reflections, emissive plasma core,
+// neon crystal shards, and obsidian radar tech-floor (strictly zero heap allocations).
+priv fn shade_reactor_fragment(
+    normal: Vec3,
+    world_pos: Vec3,
+    base_color: Vec3,
+    uv: Vec2,
+    material_raw: u32,
+    params: FrameParams,
+) -> Vec3 {
+    let base_mat = material_raw & 15u32
+    let is_refl = (material_raw & 16u32) != 0u32
+
+    let n = Vec3.normalize(normal)
+    let v = Vec3.normalize(Vec3.sub(params.eye, world_pos))
+    let l_key = Vec3.normalize(params.key_light)
+    let l_rim = Vec3.normalize(params.rim_light)
+
+    if base_mat == 2u32 {
+        // Obsidian tech-floor: concentric neon radar rings + crisp perspective grid + contact glow
+        let gx = std.f32.abs(world_pos.x - std.f32.round(world_pos.x))
+        let gz = std.f32.abs(world_pos.z - std.f32.round(world_pos.z))
+        let line_x = clamp_f32((0.022 - gx) / 0.022, 0.0, 1.0)
+        let line_z = clamp_f32((0.022 - gz) / 0.022, 0.0, 1.0)
+        let grid = if line_x > line_z { line_x } else { line_z }
+
+        let rad = std.f32.sqrt(world_pos.x * world_pos.x + world_pos.z * world_pos.z)
+        let rad2 = rad * rad
+        let fade = fast_exp_neg(rad2 * 0.032)
+        let shadow = 1.0 - 0.65 * fast_exp_neg(rad2 * 0.35)
+
+        // Concentric glowing radar rings pulsing gently outward
+        let ring1 = clamp_f32(1.0 - std.f32.abs(rad - 2.35) * 16.0, 0.0, 1.0)
+        let ring2 = clamp_f32(1.0 - std.f32.abs(rad - 3.65) * 12.0, 0.0, 1.0)
+        let pulse_r = 2.0 + (params.time_s * 1.4 - std.f32.floor(params.time_s * 1.4)) * 7.0
+        let ring_pulse = clamp_f32(1.0 - std.f32.abs(rad - pulse_r) * 7.0, 0.0, 1.0) * fast_exp_neg(pulse_r * 0.16)
+
+        // Molten crimson reflection pool beneath the core + electric cyan grid
+        let core_pool = fast_exp_neg(rad2 * 0.24) * 0.42
+        let br = 0.012 * shadow + grid * 0.08 * fade + ring1 * 0.55 + ring2 * 0.18 + ring_pulse * 0.25 + core_pool * 1.15
+        let bg = 0.015 * shadow + grid * 0.26 * fade + ring1 * 0.14 + ring2 * 0.68 + ring_pulse * 0.62 + core_pool * 0.26
+        let bb = 0.028 * shadow + grid * 0.46 * fade + ring1 * 0.24 + ring2 * 1.10 + ring_pulse * 0.98 + core_pool * 0.22
+        return Vec3.new(br, bg, bb)
+    }
+
+    if base_mat == 3u32 {
+        // Pulsing molten plasma core with animated harmonic veins (triggers HDR bloom!)
+        let t = params.time_s
+        let w1 = std.f32.sin(world_pos.x * 7.2 + t * 3.4) * std.f32.cos(world_pos.y * 6.8 - t * 2.7)
+        let w2 = std.f32.sin(world_pos.z * 8.4 - t * 2.9 + w1 * 1.8)
+        let vein = clamp_f32(std.f32.abs(w1 + w2) * 0.72, 0.0, 1.0)
+        let ndv = clamp_f32(Vec3.dot(n, v), 0.0, 1.0)
+        let rim = pow3_f32(1.0 - ndv)
+
+        let hot = clamp_f32(vein * vein, 0.0, 1.0)
+        let col = Vec3.lerp(
+            Vec3.new(1.38, 0.10, 0.07) // deep blazing crimson plasma
+            Vec3.new(2.25, 1.15, 0.24) // fiery molten amber-gold veins
+            hot
+        )
+        let rim_glow = Vec3.scale(Vec3.new(1.1, 0.14, 0.42), rim * 1.15)
+        let total = Vec3.add(col, rim_glow)
+        return if is_refl { Vec3.scale(total, 0.36) } else { total }
+    }
+
+    let ndl_key = clamp_f32(Vec3.dot(n, l_key), 0.0, 1.0)
+    let ndl_rim = clamp_f32(Vec3.dot(n, l_rim), 0.0, 1.0)
+    let ndv = clamp_f32(Vec3.dot(n, v), 0.0, 1.0)
+
+    let h_key = Vec3.normalize(Vec3.add(l_key, v))
+    let ndh_key = clamp_f32(Vec3.dot(n, h_key), 0.0, 1.0)
+    let refl_dir = Vec3.reflect(Vec3.scale(v, -1.0), n)
+    let env = sample_studio_env(refl_dir)
+
+    if base_mat == 4u32 {
+        // Faceted glowing crystal shard (crisp metallic facet + bright HDR emissive edge)
+        let spec = pow96_f32(ndh_key) * 2.8
+        let fresnel = pow3_f32(1.0 - ndv)
+        let lit = Vec3.add(
+            Vec3.scale(base_color, 0.65 + ndl_key * 0.85 + 0.35 * fresnel)
+            Vec3.add(Vec3.scale(env, 0.55 + fresnel * 0.6), Vec3.new(spec, spec, spec))
+        )
+        return if is_refl { Vec3.scale(lit, 0.36) } else { lit }
+    }
+
+    // Material 0 = liquid chrome/titanium gimbal rings; Material 1 = anodized crimson-gold energy cage
+    let is_chrome = base_mat == 0u32
+    let metallic = if is_chrome { 0.94 } else { 0.82 }
+    let f0 = if is_chrome { 0.72 } else { 0.42 }
+    let fresnel = f0 + (1.0 - f0) * pow4_f32(1.0 - ndv)
+
+    let band = 0.92 + 0.08 * std.f32.sin(uv.x * 64.0)
+    let albedo = Vec3.scale(base_color, band)
+
+    // Core inner bounce lighting illuminates the inside faces of the gimbal rings with molten fire!
+    let dist_core = Vec3.len(world_pos)
+    let to_core = Vec3.scale(world_pos, if dist_core > 0.01 { -1.0 / dist_core } else { 0.0 })
+    let core_ndl = clamp_f32(Vec3.dot(n, to_core), 0.0, 1.0)
+    let core_atten = fast_exp_neg(dist_core * 0.55)
+    let core_bounce = Vec3.scale(Vec3.new(2.2, 0.42, 0.16), core_ndl * core_atten * 1.45)
+
+    let key_col = Vec3.new(1.0, 0.94, 0.84)
+    let rim_col = Vec3.new(0.18, 0.86, 1.0)
+    let spec_key = (if is_chrome { pow128_f32(ndh_key) } else { pow64_f32(ndh_key) }) * 3.0
+
+    let env_tint = Vec3.lerp(Vec3.new(1.0, 1.0, 1.0), albedo, metallic * 0.72)
+    let refl = Vec3.mul_v(Vec3.mul_v(env, env_tint), Vec3.new(fresnel, fresnel, fresnel))
+    let diffuse = Vec3.mul_v(albedo, Vec3.add(
+        Vec3.new(0.03, 0.035, 0.055),
+        Vec3.add(Vec3.scale(key_col, ndl_key * (1.0 - metallic * 0.65)), Vec3.scale(rim_col, ndl_rim * 0.35)),
+    ))
+    let spec = Vec3.mul_v(env_tint, Vec3.scale(key_col, spec_key))
+    let out = Vec3.add(Vec3.add(diffuse, refl), Vec3.add(spec, core_bounce))
+
+    if is_refl {
+        let h_below = clamp_f32(FLOOR_Y - world_pos.y, 0.0, 4.5)
+        let r_fade = fast_exp_neg(h_below * 0.48) * 0.42
+        Vec3.scale(out, r_fade)
+    } else {
+        out
+    }
+}
+
+// True 4-wide SIMD f32x4 fast shading for chrome/titanium/gold Reactor Core rings & knot!
+// Shades 4 pixels simultaneously in NEON/SSE/Wasm SIMD128 registers — zero heap allocations.
+@inline
+priv fn simd_fast_exp_neg4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    let x2 = std.simd.f32x4.mul(x, x)
+    let d = std.simd.f32x4.fma(x2, std.simd.f32x4.fma(x, std.simd.f32x4.splat(0.16666667), std.simd.f32x4.splat(0.5)), std.simd.f32x4.add(one, x))
+    std.simd.f32x4.div(one, d)
+}
+
+@inline
+priv fn simd_pow4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let x2 = std.simd.f32x4.mul(x, x)
+    std.simd.f32x4.mul(x2, x2)
+}
+
+@inline
+priv fn simd_pow64(x: simd<f32, 4>) -> simd<f32, 4> {
+    let p = std.simd.f32x4.mul(x, x)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    std.simd.f32x4.mul(p, p)
+}
+
+@inline
+priv fn simd_pow128(x: simd<f32, 4>) -> simd<f32, 4> {
+    let p = std.simd.f32x4.mul(x, x)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    std.simd.f32x4.mul(p, p)
+}
+
+@inline
+priv fn shade_metal_wave4(
+    tri: TriSetup,
+    base_mat: u32,
+    w0: simd<f32, 4>,
+    w1: simd<f32, 4>,
+    w2: simd<f32, 4>,
+    params: FrameParams,
+) -> (simd<u32, 4>, simd<u32, 4>, simd<u32, 4>) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let eps = std.simd.f32x4.splat(1.0e-7)
+
+    let iw = std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.inv_w0),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.inv_w1), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.inv_w2))))
+    let w = std.simd.f32x4.div(one, std.simd.f32x4.max(iw, eps))
+
+    // Perspective-correct world normal (4 lanes)
+    let nx = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.x),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.x)))), w)
+    let ny = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.y),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.y)))), w)
+    let nz = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.z),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.z)))), w)
+    let n_len = std.simd.f32x4.sqrt(std.simd.f32x4.max(
+        std.simd.f32x4.fma(nx, nx, std.simd.f32x4.fma(ny, ny, std.simd.f32x4.mul(nz, nz))), eps))
+    let inv_nl = std.simd.f32x4.div(one, n_len)
+    nx = std.simd.f32x4.mul(nx, inv_nl)
+    ny = std.simd.f32x4.mul(ny, inv_nl)
+    nz = std.simd.f32x4.mul(nz, inv_nl)
+
+    // Perspective-correct world pos (4 lanes)
+    let wpx = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.x),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.x)))), w)
+    let wpy = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.y),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.y)))), w)
+    let wpz = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.z),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.z)))), w)
+
+    // Albedo (4 lanes)
+    let ar = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.x),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.x)))), w)
+    let ag = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.y),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.y)))), w)
+    let ab = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.z),
+        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.z)))), w)
+
+    // View vector V = normalize(eye - wp)
+    let vx = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.x), wpx)
+    let vy = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.y), wpy)
+    let vz = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.z), wpz)
+    let inv_vl = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(std.simd.f32x4.max(
+        std.simd.f32x4.fma(vx, vx, std.simd.f32x4.fma(vy, vy, std.simd.f32x4.mul(vz, vz))), eps)))
+    vx = std.simd.f32x4.mul(vx, inv_vl)
+    vy = std.simd.f32x4.mul(vy, inv_vl)
+    vz = std.simd.f32x4.mul(vz, inv_vl)
+
+    let lk = Vec3.normalize(params.key_light)
+    let lr = Vec3.normalize(params.rim_light)
+    let lkx = std.simd.f32x4.splat(lk.x)
+    let lky = std.simd.f32x4.splat(lk.y)
+    let lkz = std.simd.f32x4.splat(lk.z)
+
+    let ndl_k = std.simd.f32x4.clamp(std.simd.f32x4.fma(nx, lkx, std.simd.f32x4.fma(ny, lky, std.simd.f32x4.mul(nz, lkz))), 0.0, 1.0)
+    let ndl_r = std.simd.f32x4.clamp(std.simd.f32x4.fma(nx, std.simd.f32x4.splat(lr.x),
+        std.simd.f32x4.fma(ny, std.simd.f32x4.splat(lr.y), std.simd.f32x4.mul(nz, std.simd.f32x4.splat(lr.z)))), 0.0, 1.0)
+    let ndv_raw = std.simd.f32x4.fma(nx, vx, std.simd.f32x4.fma(ny, vy, std.simd.f32x4.mul(nz, vz)))
+    let ndv = std.simd.f32x4.clamp(ndv_raw, 0.0, 1.0)
+
+    // Half vector H = normalize(L + V)
+    let hx = std.simd.f32x4.add(lkx, vx)
+    let hy = std.simd.f32x4.add(lky, vy)
+    let hz = std.simd.f32x4.add(lkz, vz)
+    let inv_hl = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(std.simd.f32x4.max(
+        std.simd.f32x4.fma(hx, hx, std.simd.f32x4.fma(hy, hy, std.simd.f32x4.mul(hz, hz))), eps)))
+    let ndh = std.simd.f32x4.clamp(std.simd.f32x4.mul(
+        std.simd.f32x4.fma(nx, hx, std.simd.f32x4.fma(ny, hy, std.simd.f32x4.mul(nz, hz))), inv_hl), 0.0, 1.0)
+
+    // Reflection vector R = 2*(N.V)*N - V
+    let two_ndv = std.simd.f32x4.add(ndv_raw, ndv_raw)
+    let rx = std.simd.f32x4.fma(two_ndv, nx, std.simd.f32x4.neg(vx))
+    let ry = std.simd.f32x4.fma(two_ndv, ny, std.simd.f32x4.neg(vy))
+
+    // Procedural HDRI studio softbox map across 4 lanes!
+    let horiz = simd_fast_exp_neg4(std.simd.f32x4.mul(std.simd.f32x4.abs(ry), std.simd.f32x4.splat(5.2)))
+    let er = std.simd.f32x4.fma(horiz, std.simd.f32x4.splat(0.16), std.simd.f32x4.splat(0.025))
+    let eg = std.simd.f32x4.fma(horiz, std.simd.f32x4.splat(0.055), std.simd.f32x4.splat(0.032))
+    let eb = std.simd.f32x4.fma(horiz, std.simd.f32x4.splat(0.14), std.simd.f32x4.splat(0.068))
+
+    // Overhead softbox strip
+    let top_box = std.simd.f32x4.mul(
+        std.simd.f32x4.clamp(std.simd.f32x4.fma(std.simd.f32x4.abs(rx), std.simd.f32x4.splat(-2.2), one), 0.0, 1.0),
+        std.simd.f32x4.clamp(std.simd.f32x4.mul(std.simd.f32x4.sub(ry, std.simd.f32x4.splat(0.56)), std.simd.f32x4.splat(4.5)), 0.0, 1.0),
+    )
+    let top_i = std.simd.f32x4.mul(top_box, std.simd.f32x4.splat(2.2))
+    er = std.simd.f32x4.fma(top_i, std.simd.f32x4.splat(0.94), er)
+    eg = std.simd.f32x4.fma(top_i, std.simd.f32x4.splat(0.97), eg)
+    eb = std.simd.f32x4.fma(top_i, std.simd.f32x4.splat(1.08), eb)
+
+    // Warm key strip (+X) + electric cyan rim strip (-X)
+    let warm_s = std.simd.f32x4.mul(
+        std.simd.f32x4.clamp(std.simd.f32x4.fma(std.simd.f32x4.abs(std.simd.f32x4.sub(ry, std.simd.f32x4.splat(0.24))), std.simd.f32x4.splat(-3.1), one), 0.0, 1.0),
+        std.simd.f32x4.mul(std.simd.f32x4.max(std.simd.f32x4.sub(rx, std.simd.f32x4.splat(0.45)), zero), std.simd.f32x4.splat(3.2)),
+    )
+    er = std.simd.f32x4.fma(warm_s, std.simd.f32x4.splat(1.25), er)
+    eg = std.simd.f32x4.fma(warm_s, std.simd.f32x4.splat(0.72), eg)
+    eb = std.simd.f32x4.fma(warm_s, std.simd.f32x4.splat(0.28), eb)
+
+    let cyan_s = std.simd.f32x4.mul(
+        std.simd.f32x4.clamp(std.simd.f32x4.fma(std.simd.f32x4.abs(std.simd.f32x4.sub(ry, std.simd.f32x4.splat(0.16))), std.simd.f32x4.splat(-2.8), one), 0.0, 1.0),
+        std.simd.f32x4.mul(std.simd.f32x4.max(std.simd.f32x4.sub(std.simd.f32x4.neg(rx), std.simd.f32x4.splat(0.42)), zero), std.simd.f32x4.splat(4.0)),
+    )
+    er = std.simd.f32x4.fma(cyan_s, std.simd.f32x4.splat(0.16), er)
+    eg = std.simd.f32x4.fma(cyan_s, std.simd.f32x4.splat(0.88), eg)
+    eb = std.simd.f32x4.fma(cyan_s, std.simd.f32x4.splat(1.28), eb)
+
+    let is_chrome = base_mat == 0u32
+    let metallic: f32 = if is_chrome { 0.94 } else { 0.82 }
+    let f0: f32 = if is_chrome { 0.72 } else { 0.42 }
+    let fresnel = std.simd.f32x4.fma(simd_pow4(std.simd.f32x4.sub(one, ndv)), std.simd.f32x4.splat(1.0 - f0), std.simd.f32x4.splat(f0))
+
+    // Molten plasma core bounce light (4 lanes)
+    let d_core = std.simd.f32x4.sqrt(std.simd.f32x4.max(
+        std.simd.f32x4.fma(wpx, wpx, std.simd.f32x4.fma(wpy, wpy, std.simd.f32x4.mul(wpz, wpz))), std.simd.f32x4.splat(0.0001)))
+    let inv_dc = std.simd.f32x4.div(one, d_core)
+    let core_ndl = std.simd.f32x4.clamp(std.simd.f32x4.neg(std.simd.f32x4.mul(
+        std.simd.f32x4.fma(nx, wpx, std.simd.f32x4.fma(ny, wpy, std.simd.f32x4.mul(nz, wpz))), inv_dc)), 0.0, 1.0)
+    let core_i = std.simd.f32x4.mul(std.simd.f32x4.mul(core_ndl, simd_fast_exp_neg4(std.simd.f32x4.mul(d_core, std.simd.f32x4.splat(0.55)))), std.simd.f32x4.splat(1.45))
+
+    let spec_k = std.simd.f32x4.mul(if is_chrome { simd_pow128(ndh) } else { simd_pow64(ndh) }, std.simd.f32x4.splat(3.0))
+    let m_tint = metallic * 0.72
+    let im_tint = 1.0 - m_tint
+    let et_r = std.simd.f32x4.fma(ar, std.simd.f32x4.splat(m_tint), std.simd.f32x4.splat(im_tint))
+    let et_g = std.simd.f32x4.fma(ag, std.simd.f32x4.splat(m_tint), std.simd.f32x4.splat(im_tint))
+    let et_b = std.simd.f32x4.fma(ab, std.simd.f32x4.splat(m_tint), std.simd.f32x4.splat(im_tint))
+
+    let diff_k = std.simd.f32x4.mul(ndl_k, std.simd.f32x4.splat(1.0 - metallic * 0.65))
+    let cr = std.simd.f32x4.fma(ar, std.simd.f32x4.fma(diff_k, std.simd.f32x4.splat(1.0), std.simd.f32x4.fma(ndl_r, std.simd.f32x4.splat(0.063), std.simd.f32x4.splat(0.03))),
+        std.simd.f32x4.fma(std.simd.f32x4.mul(er, et_r), fresnel,
+        std.simd.f32x4.fma(et_r, spec_k, std.simd.f32x4.mul(core_i, std.simd.f32x4.splat(2.2)))))
+    let cg = std.simd.f32x4.fma(ag, std.simd.f32x4.fma(diff_k, std.simd.f32x4.splat(0.94), std.simd.f32x4.fma(ndl_r, std.simd.f32x4.splat(0.301), std.simd.f32x4.splat(0.035))),
+        std.simd.f32x4.fma(std.simd.f32x4.mul(eg, et_g), fresnel,
+        std.simd.f32x4.fma(et_g, std.simd.f32x4.mul(spec_k, std.simd.f32x4.splat(0.94)), std.simd.f32x4.mul(core_i, std.simd.f32x4.splat(0.42)))))
+    let cb = std.simd.f32x4.fma(ab, std.simd.f32x4.fma(diff_k, std.simd.f32x4.splat(0.84), std.simd.f32x4.fma(ndl_r, std.simd.f32x4.splat(0.35), std.simd.f32x4.splat(0.055))),
+        std.simd.f32x4.fma(std.simd.f32x4.mul(eb, et_b), fresnel,
+        std.simd.f32x4.fma(et_b, std.simd.f32x4.mul(spec_k, std.simd.f32x4.splat(0.84)), std.simd.f32x4.mul(core_i, std.simd.f32x4.splat(0.16)))))
+
+    if (tri.material & 16u32) != 0u32 {
+        let h_below = std.simd.f32x4.clamp(std.simd.f32x4.sub(std.simd.f32x4.splat(FLOOR_Y), wpy), 0.0, 4.5)
+        let rf = std.simd.f32x4.mul(simd_fast_exp_neg4(std.simd.f32x4.mul(h_below, std.simd.f32x4.splat(0.48))), std.simd.f32x4.splat(0.42))
+        cr = std.simd.f32x4.mul(cr, rf)
+        cg = std.simd.f32x4.mul(cg, rf)
+        cb = std.simd.f32x4.mul(cb, rf)
+    }
+
+    (aces_srgb_u32x4(cr), aces_srgb_u32x4(cg), aces_srgb_u32x4(cb))
+}
+
+// Wide-wave 4-lane SIMD tile rasterizer.
+// Strictly zero heap allocations (verified by @budget(max_heap_allocs: 0) test).
+pub fn rasterize_tile_simd(
+    tris: [TriSetup],
+    bin_indices: [u32],
+    tile_x: u32,
+    tile_y: u32,
+    params: FrameParams,
+    worker_id: u32,
+    mut color_tile: [u32],
+    mut depth_tile: [f32],
+    spirv_opt: Option<SpirvModule>,
+    mut vm: SpirvVm,
+) {
+    let tile_ox = tile_x * TILE_SIZE
+    let tile_oy = tile_y * TILE_SIZE
+    let tile_end_x = tile_ox + TILE_SIZE
+    let tile_end_y = tile_oy + TILE_SIZE
+    let view_end_x = if tile_end_x > params.width { params.width } else { tile_end_x }
+    let view_end_y = if tile_end_y > params.height { params.height } else { tile_end_y }
+    let fw = params.width.to_f32()
+
+    let zero4 = std.simd.f32x4.splat(0.0)
+    let one4 = std.simd.f32x4.splat(1.0)
+    let lane_offs = std.simd.f32x4.from_array([0.5, 1.5, 2.5, 3.5])
+    let show_heat = params.shade_mode == SHADE_HEATMAP_SPLIT && params.heatmap_split_x >= 0.0
+    let wt = worker_tint_rgb(worker_id)
+    let heat_density = clamp_f32(bin_indices.len().to_f32() / 110.0, 0.0, 1.0)
+
+    for bi in 0..bin_indices.len() {
+        let tri_idx = bin_indices[bi].to_u64()
+        let tri = tris[tri_idx]
+        let base_mat = tri.material & 15u32
+        let is_floor = base_mat == 2u32
+
+        let min_x = if tri.min_x > tile_ox { tri.min_x } else { tile_ox }
+        let max_x = if tri.max_x < view_end_x { tri.max_x } else { view_end_x }
+        let min_y = if tri.min_y > tile_oy { tri.min_y } else { tile_oy }
+        let max_y = if tri.max_y < view_end_y { tri.max_y } else { view_end_y }
+        if max_x <= min_x || max_y <= min_y {
+            continue
+        }
+
+        let local_min_x = min_x - tile_ox
+        let wave_start_lx = local_min_x & 0xFFFF_FFFCu32
+        let wave_start_x = tile_ox + wave_start_lx
+
+        let dx0_4 = std.simd.f32x4.splat(tri.e0_dx)
+        let dx1_4 = std.simd.f32x4.splat(tri.e1_dx)
+        let dx2_4 = std.simd.f32x4.splat(tri.e2_dx)
+        let inv_area4 = std.simd.f32x4.splat(tri.inv_area)
+
+        let z0_4 = std.simd.f32x4.splat(tri.z0)
+        let z1_4 = std.simd.f32x4.splat(tri.z1)
+        let z2_4 = std.simd.f32x4.splat(tri.z2)
+
+        let step0_x4 = std.simd.f32x4.splat(tri.e0_dx * 4.0)
+        let step1_x4 = std.simd.f32x4.splat(tri.e1_dx * 4.0)
+        let step2_x4 = std.simd.f32x4.splat(tri.e2_dx * 4.0)
+
+        let xs_base = std.simd.f32x4.add(std.simd.f32x4.splat(wave_start_x.to_f32()), lane_offs)
+
+        for py in min_y..max_y {
+            let fy = py.to_f32() + 0.5
+            let ly = py - tile_oy
+            let row_base = (ly * TILE_SIZE).to_u64()
+
+            let row_e0_c = std.simd.f32x4.splat(tri.e0_dy * fy + tri.e0_c)
+            let row_e1_c = std.simd.f32x4.splat(tri.e1_dy * fy + tri.e1_c)
+            let row_e2_c = std.simd.f32x4.splat(tri.e2_dy * fy + tri.e2_c)
+
+            let e0_v = std.simd.f32x4.fma(dx0_4, xs_base, row_e0_c)
+            let e1_v = std.simd.f32x4.fma(dx1_4, xs_base, row_e1_c)
+            let e2_v = std.simd.f32x4.fma(dx2_4, xs_base, row_e2_c)
+
+            let px = wave_start_x
+            while px < max_x {
+                // 4-wide half-space coverage test
+                let inside = (e0_v >= zero4) & (e1_v >= zero4) & (e2_v >= zero4)
+                let mask = std.simd.boolx4.bitmask(inside)
+
+                if mask != 0u32 {
+                    let lx = px - tile_ox
+                    let idx0 = row_base + lx.to_u64()
+
+                    let w0 = std.simd.f32x4.mul(e0_v, inv_area4)
+                    let w1 = std.simd.f32x4.mul(e1_v, inv_area4)
+                    let w2 = std.simd.f32x4.mul(e2_v, inv_area4)
+                    let z4 = std.simd.f32x4.fma(w0, z0_4, std.simd.f32x4.fma(w1, z1_4, std.simd.f32x4.mul(w2, z2_4)))
+
+                    let old_d4 = std.simd.f32x4.load_slice(depth_tile, idx0)
+                    let z_pass = inside & (z4 >= zero4) & (z4 <= one4) & (z4 < old_d4)
+                    let z_mask = std.simd.boolx4.bitmask(z_pass)
+
+                    if z_mask != 0u32 {
+                        let new_d4 = std.simd.f32x4.select(z_pass, z4, old_d4)
+                        std.simd.f32x4.store_slice(new_d4, mut depth_tile, idx0)
+
+                        // Fast 4-wide SIMD shading path for metallic Reactor Core rings & knot!
+                        if params.shade_mode == SHADE_STUDIO_SIMD && (base_mat == 0u32 || base_mat == 1u32) {
+                            let (r4u, g4u, b4u) = shade_metal_wave4(tri, base_mat, w0, w1, w2, params)
+                            let ra = std.simd.u32x4.to_array(r4u)
+                            let ga = std.simd.u32x4.to_array(g4u)
+                            let ba = std.simd.u32x4.to_array(b4u)
+                            for lane in 0u32..4u32 {
+                                if (z_mask & (1u32 << lane)) != 0u32 && (px + lane) < max_x {
+                                    let lu = lane.to_u64()
+                                    color_tile[idx0 + lu] = ra[lu] | (ga[lu] << 8u32) | (ba[lu] << 16u32) | 0xFF00_0000u32
+                                }
+                            }
+                        } else {
+                        let w0_arr = std.simd.f32x4.to_array(w0)
+                        let w1_arr = std.simd.f32x4.to_array(w1)
+                        let w2_arr = std.simd.f32x4.to_array(w2)
+                        let z_arr = std.simd.f32x4.to_array(z4)
+
+                        for lane in 0u32..4u32 {
+                            if (z_mask & (1u32 << lane)) != 0u32 {
+                                let gpx = px + lane
+                                if gpx >= max_x { continue }
+                                let l_u64 = lane.to_u64()
+                                let bw0 = w0_arr[l_u64]
+                                let bw1 = w1_arr[l_u64]
+                                let bw2 = w2_arr[l_u64]
+                                let p_idx = idx0 + l_u64
+
+                                let iw = bw0 * tri.inv_w0 + bw1 * tri.inv_w1 + bw2 * tri.inv_w2
+                                let w = if iw > 1.0e-7 { 1.0 / iw } else { 1.0 }
+
+                                let nx = (bw0 * tri.n0.x + bw1 * tri.n1.x + bw2 * tri.n2.x) * w
+                                let ny = (bw0 * tri.n0.y + bw1 * tri.n1.y + bw2 * tri.n2.y) * w
+                                let nz = (bw0 * tri.n0.z + bw1 * tri.n1.z + bw2 * tri.n2.z) * w
+                                let wp = Vec3.new(
+                                    (bw0 * tri.wp0.x + bw1 * tri.wp1.x + bw2 * tri.wp2.x) * w
+                                    (bw0 * tri.wp0.y + bw1 * tri.wp1.y + bw2 * tri.wp2.y) * w
+                                    (bw0 * tri.wp0.z + bw1 * tri.wp1.z + bw2 * tri.wp2.z) * w
+                                )
+                                let col = Vec3.new(
+                                    (bw0 * tri.c0.x + bw1 * tri.c1.x + bw2 * tri.c2.x) * w
+                                    (bw0 * tri.c0.y + bw1 * tri.c1.y + bw2 * tri.c2.y) * w
+                                    (bw0 * tri.c0.z + bw1 * tri.c1.z + bw2 * tri.c2.z) * w
+                                )
+                                let uv = Vec2.new(
+                                    (bw0 * tri.uv0.x + bw1 * tri.uv1.x + bw2 * tri.uv2.x) * w
+                                    (bw0 * tri.uv0.y + bw1 * tri.uv1.y + bw2 * tri.uv2.y) * w
+                                )
+
+                                // Diagnostic 4-column pass split: PBR | Wireframe | Normals | Z-Depth
+                                let pass_col_opt: i32 = -1i32
+                                if params.shade_mode == SHADE_PASSES_SPLIT {
+                                    let vx = gpx.to_f32() / fw
+                                    if vx >= 0.25 && vx < 0.50 { pass_col_opt = 1i32 }
+                                    else if vx >= 0.50 && vx < 0.75 { pass_col_opt = 2i32 }
+                                    else if vx >= 0.75 { pass_col_opt = 3i32 }
+                                }
+
+                                let cr: f32 = 0.0
+                                let cg: f32 = 0.0
+                                let cb: f32 = 0.0
+
+                                if pass_col_opt == 1i32 {
+                                    // Razor-sharp barycentric wireframe + dark holographic fill
+                                    let m01 = if bw0 < bw1 { bw0 } else { bw1 }
+                                    let min_b = if m01 < bw2 { m01 } else { bw2 }
+                                    if min_b < 0.048 {
+                                        if base_mat == 3u32 {
+                                            cr = 1.6; cg = 0.52; cb = 0.18
+                                        } else if base_mat == 4u32 {
+                                            cr = 1.0; cg = 0.35; cb = 1.4
+                                        } else if is_floor {
+                                            cr = 0.10; cg = 0.38; cb = 0.62
+                                        } else {
+                                            cr = 0.22; cg = 1.15; cb = 1.45
+                                        }
+                                    } else {
+                                        cr = 0.014; cg = 0.028; cb = 0.056
+                                    }
+                                } else if pass_col_opt == 2i32 {
+                                    // Crisp, vivid world-space normal buffer (no bloom blowout!)
+                                    let nn = Vec3.normalize(Vec3.new(nx, ny, nz))
+                                    if is_floor {
+                                        cr = 0.08; cg = 0.28; cb = 0.22
+                                    } else {
+                                        cr = (nn.x * 0.5 + 0.5) * 0.55
+                                        cg = (nn.y * 0.5 + 0.5) * 0.55
+                                        cb = (nn.z * 0.5 + 0.5) * 0.55
+                                    }
+                                } else if pass_col_opt == 3i32 {
+                                    // Perspective-true linearized Z-depth heat ramp using world eye distance `w`!
+                                    let d = clamp_f32(1.0 - (w - 3.6) / 9.2, 0.0, 1.0)
+                                    let d2 = d * d
+                                    let _z_keep = z_arr[l_u64]
+                                    cr = d2 * d * 0.95
+                                    cg = d2 * 0.90
+                                    cb = 0.05 + d * 0.85
+                                } else {
+                                    let lit = if params.shade_mode == SHADE_SPIRV_VM && base_mat != 2u32 && base_mat != 3u32 {
+                                        match spirv_opt {
+                                            .Some(m) => {
+                                                let inp = ShaderInput {
+                                                    normal: Vec3.new(nx, ny, nz)
+                                                    view_dir: Vec3.normalize(Vec3.sub(params.eye, wp))
+                                                    light_dir: Vec3.normalize(params.key_light)
+                                                    color: col
+                                                    uv
+                                                }
+                                                match SpirvVm.exec_fragment(mut vm, m, inp) {
+                                                    .Ok(out4) => Vec3.new(out4.x, out4.y, out4.z)
+                                                    .Err(_) => Vec3.new(1.0, 0.0, 1.0)
+                                                }
+                                            }
+                                            .None => shade_reactor_fragment(Vec3.new(nx, ny, nz), wp, col, uv, tri.material, params)
+                                        }
+                                    } else {
+                                        shade_reactor_fragment(Vec3.new(nx, ny, nz), wp, col, uv, tri.material, params)
+                                    }
+                                    cr = lit.x
+                                    cg = lit.y
+                                    cb = lit.z
+                                }
+
+                                if show_heat && gpx.to_f32() >= params.heatmap_split_x {
+                                    let mix_amt = 0.36 + heat_density * 0.24
+                                    let luma = cr * 0.30 + cg * 0.59 + cb * 0.11
+                                    let shade = 0.18 + clamp_f32(luma, 0.0, 1.1) * 0.72
+                                    cr = cr * (1.0 - mix_amt) + (wt.x * shade) * mix_amt
+                                    cg = cg * (1.0 - mix_amt) + (wt.y * shade) * mix_amt
+                                    cb = cb * (1.0 - mix_amt) + (wt.z * shade) * mix_amt
+                                    if lx + lane == 0u32 || ly == 0u32 {
+                                        cr = cr + wt.x * 0.52
+                                        cg = cg + wt.y * 0.52
+                                        cb = cb + wt.z * 0.52
+                                    }
+                                }
+
+                                // Skip ACES wash on exact diagnostic Normal & Depth strips for razor-sharp RGB accuracy.
+                                let r8 = if pass_col_opt == 2i32 || pass_col_opt == 3i32 {
+                                    (clamp_f32(cr, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                                } else {
+                                    linear_to_srgb_u8(aces_tonemap(cr))
+                                }
+                                let g8 = if pass_col_opt == 2i32 || pass_col_opt == 3i32 {
+                                    (clamp_f32(cg, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                                } else {
+                                    linear_to_srgb_u8(aces_tonemap(cg))
+                                }
+                                let b8 = if pass_col_opt == 2i32 || pass_col_opt == 3i32 {
+                                    (clamp_f32(cb, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                                } else {
+                                    linear_to_srgb_u8(aces_tonemap(cb))
+                                }
+
+                                // Alpha-blend the obsidian tech floor over any mirrored planar reflection underneath!
+                                if is_floor && pass_col_opt < 0i32 && !show_heat {
+                                    color_tile[p_idx] = blend_pixel_over(color_tile[p_idx], r8, g8, b8, 178u32)
+                                } else {
+                                    color_tile[p_idx] = pack_rgba8(r8, g8, b8, 255u8)
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+
+                e0_v = std.simd.f32x4.add(e0_v, step0_x4)
+                e1_v = std.simd.f32x4.add(e1_v, step1_x4)
+                e2_v = std.simd.f32x4.add(e2_v, step2_x4)
+                px = px + 4u32
+            }
+        }
+    }
+
+    // Glowing vertical scanner divider(s) for Heatmap Split or 4-Pass Diagnostic mode.
+    if show_heat {
+        draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, params.heatmap_split_x.to_i32(), 56u8, 224u8, 255u8)
+    } else if params.shade_mode == SHADE_PASSES_SPLIT {
+        let q1 = (params.width / 4u32).to_i32()
+        let q2 = (params.width / 2u32).to_i32()
+        let q3 = ((params.width * 3u32) / 4u32).to_i32()
+        draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, q1, 56u8, 224u8, 255u8)
+        draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, q2, 255u8, 178u8, 72u8)
+        draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, q3, 188u8, 92u8, 255u8)
+    }
+}
+
+priv fn draw_glow_divider(
+    mut color_tile: [u32],
+    tile_ox: u32,
+    tile_oy: u32,
+    width: u32,
+    height: u32,
+    sx_i: i32,
+    gr: u8,
+    gg: u8,
+    gb: u8,
+) {
+    if tile_ox.to_i32() > sx_i + 14i32 || (tile_ox + TILE_SIZE).to_i32() < sx_i - 14i32 {
+        return
+    }
+    for ly in 0..TILE_SIZE {
+        let py = tile_oy + ly
+        if py >= height { continue }
+        let row_base = (ly * TILE_SIZE).to_u64()
+        for lx in 0..TILE_SIZE {
+            let px = tile_ox + lx
+            if px >= width { continue }
+            let d = px.to_i32() - sx_i
+            let ad = if d < 0i32 { -d } else { d }
+            if ad <= 1i32 {
+                color_tile[row_base + lx.to_u64()] = pack_rgba8(248u8, 252u8, 255u8, 255u8)
+            } else if ad <= 13i32 {
+                let fall = (13i32 - ad).to_u32()
+                let alpha = fall * fall * 11u32 / 13u32
+                let idx = row_base + lx.to_u64()
+                color_tile[idx] = blend_pixel_over(color_tile[idx], gr, gg, gb, alpha)
+            }
+        }
+    }
+}

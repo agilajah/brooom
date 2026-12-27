@@ -1,0 +1,190 @@
+namespace brooom
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tile_kernel(
+    tris: [TriSetup],
+    bin: [u32],
+    params: FrameParams,
+    mut color_tile: [u32],
+    mut depth_tile: [f32],
+    mut vm: SpirvVm,
+) {
+    rasterize_tile_simd(tris, bin, 0u32, 0u32, params, 0u32, mut color_tile, mut depth_tile, .None, mut vm)
+}
+
+test "memory budget enforces OOM cap cleanly" {
+    let b = MemoryBudget.new(1024u64)
+    assert MemoryBudget.try_alloc(mut b, 512u64) == VK_SUCCESS
+    assert b.used_bytes == 512u64
+    assert MemoryBudget.try_alloc(mut b, 600u64) == VK_ERROR_OUT_OF_HOST_MEMORY
+    assert b.rejected_oom_count == 1u64
+    assert b.used_bytes == 512u64
+    MemoryBudget.free(mut b, 256u64)
+    assert b.used_bytes == 256u64
+    assert MemoryBudget.try_alloc(mut b, 600u64) == VK_SUCCESS
+}
+
+test "gen handle packs and unpacks losslessly" {
+    let h = GenHandle { index: 42u32, generation: 7u32 }
+    let raw = GenHandle.pack_u64(h)
+    let h2 = GenHandle.unpack_u64(raw)
+    assert h2 == h
+    assert !GenHandle.is_null(h2)
+    assert GenHandle.is_null(GenHandle.null())
+}
+
+test "spirv decoder validates demo shader and rejects corrupt binaries" {
+    let words = build_demo_phong_spirv()
+    let m = match SpirvModule.decode_and_validate(words.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            SpirvModule {}
+        }
+    }
+    assert m.has_capability_shader
+    assert m.has_entry_fragment
+    assert m.bound == 64u32
+
+    // Bad magic must fail
+    let bad: Vec<u32> = [0xDEADBEEFu32, 0x00010300u32, 0u32, 8u32, 0u32]
+    assert SpirvModule.decode_and_validate(bad.view_of()) is .Err(.BadMagic { .. })
+
+    // Truncated instruction must fail
+    let trunc: Vec<u32> = [SPIRV_MAGIC, SPIRV_VERSION_1_3, 0u32, 8u32, 0u32, (5u32 << 16u32) | 17u32, 1u32]
+    assert SpirvModule.decode_and_validate(trunc.view_of()) is .Err(.TruncatedInstruction { .. })
+
+    // Execute fragment shader & verify lit output
+    let vm = SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
+    let inp = ShaderInput {
+        normal: Vec3.new(0.0, 0.0, 1.0)
+        view_dir: Vec3.new(0.0, 0.0, 1.0)
+        light_dir: Vec3.new(0.0, 0.0, 1.0)
+        color: Vec3.new(0.8, 0.2, 0.2)
+    }
+    let out = match SpirvVm.exec_fragment(mut vm, m, inp) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec4 {}
+        }
+    }
+    assert out.x > 0.5
+    assert vm.steps_last > 5u32
+
+    // Fuel guard catches runaway shader
+    let tiny_vm = SpirvVm.new(m.bound, 3u32)
+    assert SpirvVm.exec_fragment(mut tiny_vm, m, inp) is .Err(.FuelExceeded { .. })
+}
+
+test "simd tile rasterizer allocates zero bytes on heap" {
+    let verts: Vec<Vertex> = [
+        Vertex { pos: Vec3.new(0.0, 0.8, 0.0), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(1.0, 0.2, 0.3) }
+        Vertex { pos: Vec3.new(-0.8, -0.8, 0.0), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.9, 0.3) }
+        Vertex { pos: Vec3.new(0.8, -0.8, 0.0), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.4, 1.0) }
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32]
+    let tris: Vec<TriSetup> = []
+    setup_triangles(verts.view_of(), indices.view_of(), Mat4.identity(), Mat4.identity(), 32u32, 32u32, mut tris)
+    assert tris.len() == 1u64
+
+    let bin: Vec<u32> = [0u32]
+    let color: Vec<u32> = []
+    let depth: Vec<f32> = []
+    for _i in 0u64..TILE_PIXELS {
+        color.push(0xFF000000u32)
+        depth.push(1.0)
+    }
+    let params = FrameParams { width: 32u32, height: 32u32, shade_mode: SHADE_STUDIO_SIMD, eye: Vec3.new(0.0, 0.0, 2.0) }
+    let vm = SpirvVm.new(0u32, 0u32)
+
+    // Strictly fails if rasterize_tile_simd performs even a single heap allocation!
+    zero_alloc_tile_kernel(tris.view_of(), bin.view_of(), params, mut color, mut depth, mut vm)
+
+    // Center pixel must be covered and closer than clear depth 1.0
+    assert depth[16u64 * 32u64 + 16u64] < 1.0
+    assert color[16u64 * 32u64 + 16u64] != 0xFF000000u32
+}
+
+test "single-thread and multicore PoolTasks renders are byte-identical" {
+    let w: u32 = 160u32
+    let h: u32 = 120u32
+    let scene = build_hero_scene()
+    let (mvp, model, eye) = build_scene_matrices(w, h, 0.4)
+    let params = FrameParams { width: w, height: h, shade_mode: SHADE_STUDIO_SIMD, eye, time_s: 0.4 }
+
+    let s1 = SuperTileScheduler.new(w, h)
+    let fb1: Vec<u32> = []
+    let fb2: Vec<u32> = []
+    for _i in 0u64..(w.to_u64() * h.to_u64()) {
+        fb1.push(0u32)
+        fb2.push(0u32)
+    }
+    let _st1 = SuperTileScheduler.render_frame_single_threaded(mut s1, scene.verts.view_of(), scene.indices.view_of(), mvp, model, params, .None, mut fb1)
+
+    let s2 = SuperTileScheduler.new(w, h)
+    provide { std.tasks.PoolTasks } {
+        let _st2 = SuperTileScheduler.render_frame(mut s2, scene.verts.view_of(), scene.indices.view_of(), mvp, model, params, .None, mut fb2, 4u32)
+    }
+
+    assert fb1.len() == fb2.len()
+    for i in 0..fb1.len() {
+        assert fb1[i] == fb2[i]
+    }
+}
+
+test "png encoder writes valid PNG signature and IHDR" {
+    let px: Vec<u32> = [0xFFFF0000u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFFFFFFFFu32]
+    let png = encode_png_rgba(px.view_of(), 2u32, 2u32)
+    assert png.len() > 40u64
+    assert png[0u64] == 137u8
+    assert png[1u64] == 80u8
+    assert png[2u64] == 78u8
+    assert png[3u64] == 71u8
+    assert png[12u64] == 73u8 // 'I'
+    assert png[13u64] == 72u8 // 'H'
+    assert png[14u64] == 68u8 // 'D'
+    assert png[15u64] == 82u8 // 'R'
+}
+
+test "hdr bloom spreads bright core glow to neighboring pixels" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let fb: Vec<u32> = []
+    for _i in 0u64..(w.to_u64() * h.to_u64()) { fb.push(pack_rgba8(8u8, 8u8, 12u8, 255u8)) }
+    // Bright white-hot plasma spot at center (16, 16)
+    for dy in 14u32..=18u32 {
+        for dx in 14u32..=18u32 {
+            fb[dy.to_u64() * w.to_u64() + dx.to_u64()] = pack_rgba8(255u8, 240u8, 200u8, 255u8)
+        }
+    }
+    let bloom = BloomBuffers.new(w, h)
+    apply_bloom_and_vignette_single(mut fb, w, h, mut bloom, 0.9)
+    // Neighboring pixel (22, 16) must pick up warm optical bloom halo above base 8
+    let halo = fb[16u64 * w.to_u64() + 22u64]
+    assert unpack_r(halo) > 8u8
+}
+
+// Statistical benchmark harnesses for `blood bench`
+pub fn bench_spirv_vm_frag(mut b: std.perf.Bencher) -> u64 {
+    let words = build_demo_phong_spirv()
+    let m = match SpirvModule.decode_and_validate(words.view_of()) {
+        .Ok(v) => v
+        .Err(_) => SpirvModule {}
+    }
+    let vm = SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
+    let inp = ShaderInput {
+        normal: Vec3.new(0.2, 0.7, 0.68)
+        view_dir: Vec3.new(0.0, 0.3, 0.95)
+        light_dir: Vec3.new(0.58, 0.72, 0.39)
+        color: Vec3.new(0.9, 0.25, 0.2)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        match SpirvVm.exec_fragment(mut vm, m, inp) {
+            .Ok(v) => { acc = acc.wrapping_add(std.f32.to_bits(v.x).to_u64()) }
+            .Err(_) => {}
+        }
+    }
+    acc
+}

@@ -1,0 +1,16 @@
+# Blood build caches & compiler outputs
+.blood/
+web/.blood/
+target/
+
+# Compiled artifacts
+*.o
+*.dylib
+*.so
+*.dll
+*.spv
+*.rgb
+*.ppm
+
+# OS metadata
+.DS_Store

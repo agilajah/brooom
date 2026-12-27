@@ -1,0 +1,630 @@
+namespace brooom
+
+// Real Khronos SPIR-V binary decoder, validator & fuel-guarded fragment VM.
+// Supports both hand-assembled SPIR-V AND real `glslangValidator -V` GLSL 450 binaries
+// (OpDecorate Location, OpVariable Input/Output/Function, OpLoad, OpStore,
+// OpAccessChain, OpVectorShuffle, OpCompositeConstruct/Extract, OpSelect, GLSL.std.450).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203u32
+pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300u32
+pub const SPIRV_MAX_ID_BOUND: u32 = 4096u32
+pub const SPIRV_DEFAULT_FUEL: u32 = 512u32
+
+// Core opcodes
+pub const OP_NOP: u16 = 0u16
+pub const OP_EXT_INST_IMPORT: u16 = 11u16
+pub const OP_EXT_INST: u16 = 12u16
+pub const OP_MEMORY_MODEL: u16 = 14u16
+pub const OP_ENTRY_POINT: u16 = 15u16
+pub const OP_CAPABILITY: u16 = 17u16
+pub const OP_TYPE_VOID: u16 = 19u16
+pub const OP_TYPE_FLOAT: u16 = 22u16
+pub const OP_TYPE_VECTOR: u16 = 23u16
+pub const OP_TYPE_FUNCTION: u16 = 33u16
+pub const OP_CONSTANT: u16 = 43u16
+pub const OP_CONSTANT_COMPOSITE: u16 = 44u16
+pub const OP_FUNCTION: u16 = 54u16
+pub const OP_FUNCTION_END: u16 = 56u16
+pub const OP_VARIABLE: u16 = 59u16
+pub const OP_LOAD: u16 = 61u16
+pub const OP_STORE: u16 = 62u16
+pub const OP_ACCESS_CHAIN: u16 = 65u16
+pub const OP_DECORATE: u16 = 71u16
+pub const OP_VECTOR_SHUFFLE: u16 = 79u16
+pub const OP_COMPOSITE_CONSTRUCT: u16 = 80u16
+pub const OP_COMPOSITE_EXTRACT: u16 = 81u16
+pub const OP_FNEGATE: u16 = 127u16
+pub const OP_FADD: u16 = 129u16
+pub const OP_FSUB: u16 = 131u16
+pub const OP_FMUL: u16 = 133u16
+pub const OP_FDIV: u16 = 136u16
+pub const OP_VECTOR_TIMES_SCALAR: u16 = 142u16
+pub const OP_DOT: u16 = 148u16
+pub const OP_SELECT: u16 = 169u16
+pub const OP_FORD_LESS_THAN: u16 = 184u16
+pub const OP_FORD_GREATER_THAN: u16 = 186u16
+pub const OP_LABEL: u16 = 248u16
+pub const OP_RETURN: u16 = 253u16
+
+// Storage classes & decorations
+pub const SC_INPUT: u32 = 1u32
+pub const SC_OUTPUT: u32 = 3u32
+pub const SC_FUNCTION: u32 = 7u32
+pub const DEC_LOCATION: u32 = 30u32
+
+// Execution model & memory model constants
+pub const EXEC_MODEL_FRAGMENT: u32 = 4u32
+pub const CAP_SHADER: u32 = 1u32
+pub const ADDR_MODEL_LOGICAL: u32 = 0u32
+pub const MEM_MODEL_GLSL450: u32 = 1u32
+
+// GLSL.std.450 extended instruction IDs
+pub const GLSL_FABS: u32 = 4u32
+pub const GLSL_POW: u32 = 26u32
+pub const GLSL_SQRT: u32 = 31u32
+pub const GLSL_FMIN: u32 = 37u32
+pub const GLSL_FMAX: u32 = 40u32
+pub const GLSL_FCLAMP: u32 = 43u32
+pub const GLSL_FMIX: u32 = 46u32
+pub const GLSL_NORMALIZE: u32 = 69u32
+pub const GLSL_REFLECT: u32 = 71u32
+
+// Default direct register IDs (used when a module has no OpDecorate/OpVariable bindings)
+pub const REG_IN_NORMAL: u32 = 10u32
+pub const REG_IN_VIEW: u32 = 11u32
+pub const REG_IN_COLOR: u32 = 12u32
+pub const REG_IN_LIGHT_DIR: u32 = 13u32
+pub const REG_IN_UV: u32 = 14u32
+pub const REG_OUT_COLOR: u32 = 15u32
+
+@derive(Copy, Eq, Show)
+pub enum SpirvError {
+    TooShort
+    BadMagic { found: u32 }
+    BadIdBound { bound: u32 }
+    TruncatedInstruction { at_word: u32 }
+    InvalidWordCount { at_word: u32 }
+    IdOutOfRange { id: u32, bound: u32 }
+    FuelExceeded { limit: u32 }
+}
+
+@derive(Copy)
+pub struct SpirvInst {
+    pub opcode: u16 = 0u16
+    pub word_count: u16 = 1u16
+    pub result_id: u32 = 0u32
+    pub op0: u32 = 0u32
+    pub op1: u32 = 0u32
+    pub op2: u32 = 0u32
+    pub op3: u32 = 0u32
+    pub op4: u32 = 0u32
+    pub extra_count: u8 = 0u8
+}
+
+pub struct SpirvModule {
+    pub version: u32 = SPIRV_VERSION_1_3
+    pub generator: u32 = 0u32
+    pub bound: u32 = 0u32
+    pub insts: Vec<SpirvInst> = []
+    pub constants: Vec<Vec4> = []
+    pub has_capability_shader: bool = false
+    pub has_entry_fragment: bool = false
+    pub word_len: u32 = 0u32
+    pub exec_start: u32 = 0u32
+    // Bound IO variable IDs discovered from OpDecorate(Location) + OpVariable
+    pub in_normal_id: u32 = REG_IN_NORMAL
+    pub in_view_id: u32 = REG_IN_VIEW
+    pub in_color_id: u32 = REG_IN_COLOR
+    pub in_light_id: u32 = REG_IN_LIGHT_DIR
+    pub out_color_id: u32 = REG_OUT_COLOR
+    pub uses_io_vars: bool = false
+}
+
+@derive(Copy)
+pub struct ShaderInput {
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub view_dir: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub light_dir: Vec3 = Vec3 { x: 0.577, y: 0.577, z: 0.577 }
+    pub color: Vec3 = Vec3 { x: 0.9, y: 0.25, z: 0.3 }
+    pub uv: Vec2 = Vec2 {}
+}
+
+pub struct SpirvVm {
+    pub regs: Vec<Vec4> = []
+    pub steps_last: u32 = 0u32
+    pub max_steps: u32 = SPIRV_DEFAULT_FUEL
+}
+
+pub fn SpirvVm.new(bound: u32, max_steps: u32) -> SpirvVm {
+    let regs = Vec.with_capacity<Vec4>(bound.to_u64())
+    for _i in 0..bound {
+        regs.push(Vec4 {})
+    }
+    SpirvVm { regs, max_steps }
+}
+
+pub fn decode_spv_bytes(bytes: [u8]) -> Result<SpirvModule, SpirvError> {
+    if bytes.len() < 20u64 || (bytes.len() % 4u64) != 0u64 {
+        return .Err(.TooShort)
+    }
+    let n_words = bytes.len() / 4u64
+    let words = Vec.with_capacity<u32>(n_words)
+    for i in 0u64..n_words {
+        let o = i * 4u64
+        let w = bytes[o].to_u32() |
+                (bytes[o + 1u64].to_u32() << 8u32) |
+                (bytes[o + 2u64].to_u32() << 16u32) |
+                (bytes[o + 3u64].to_u32() << 24u32)
+        words.push(w)
+    }
+    SpirvModule.decode_and_validate(words.view_of())
+}
+
+pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, SpirvError> {
+    if words.len() < 5u64 {
+        return .Err(.TooShort)
+    }
+    let magic = words[0u64]
+    if magic != SPIRV_MAGIC {
+        return .Err(.BadMagic { found: magic })
+    }
+    let version = words[1u64]
+    let generator = words[2u64]
+    let bound = words[3u64]
+    if bound == 0u32 || bound > SPIRV_MAX_ID_BOUND {
+        return .Err(.BadIdBound { bound })
+    }
+
+    let constants = Vec.with_capacity<Vec4>(bound.to_u64())
+    let loc_of = Vec.with_capacity<i32>(bound.to_u64())
+    for _i in 0..bound {
+        constants.push(Vec4 {})
+        loc_of.push(-1i32)
+    }
+
+    let in_normal_id = REG_IN_NORMAL
+    let in_view_id = REG_IN_VIEW
+    let in_color_id = REG_IN_COLOR
+    let in_light_id = REG_IN_LIGHT_DIR
+    let out_color_id = REG_OUT_COLOR
+    let uses_io_vars = false
+
+    let insts: Vec<SpirvInst> = []
+    let has_cap = false
+    let has_entry = false
+    let exec_start: u32 = 0u32
+    let idx: u64 = 5u64
+    let total = words.len()
+
+    while idx < total {
+        let header = words[idx]
+        let wc = (header >> 16u32).to_u16()
+        let op = (header & 0xFFFFu32).to_u16()
+        if wc == 0u16 {
+            return .Err(.InvalidWordCount { at_word: idx.to_u32() })
+        }
+        let wc_u64 = wc.to_u64()
+        if idx + wc_u64 > total {
+            return .Err(.TruncatedInstruction { at_word: idx.to_u32() })
+        }
+
+        let inst = SpirvInst { opcode: op, word_count: wc }
+
+        if op == OP_CAPABILITY && wc >= 2u16 {
+            inst.op0 = words[idx + 1u64]
+            if inst.op0 == CAP_SHADER { has_cap = true }
+        } else if op == OP_MEMORY_MODEL && wc >= 3u16 {
+            inst.op0 = words[idx + 1u64]
+            inst.op1 = words[idx + 2u64]
+        } else if op == OP_ENTRY_POINT && wc >= 3u16 {
+            inst.op0 = words[idx + 1u64]
+            inst.op1 = words[idx + 2u64]
+            if inst.op0 == EXEC_MODEL_FRAGMENT { has_entry = true }
+        } else if op == OP_DECORATE && wc >= 4u16 {
+            let target = words[idx + 1u64]
+            let dec = words[idx + 2u64]
+            if dec == DEC_LOCATION && target < bound {
+                loc_of[target.to_u64()] = words[idx + 3u64].to_i32()
+            }
+        } else if op == OP_VARIABLE && wc >= 4u16 {
+            let rid = words[idx + 2u64]
+            let sc = words[idx + 3u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            let loc = loc_of[rid.to_u64()]
+            if sc == SC_INPUT && loc >= 0i32 {
+                uses_io_vars = true
+                match loc {
+                    0i32 => { in_normal_id = rid }
+                    1i32 => { in_view_id = rid }
+                    2i32 => { in_color_id = rid }
+                    3i32 => { in_light_id = rid }
+                    _ => {}
+                }
+            } else if sc == SC_OUTPUT && loc == 0i32 {
+                uses_io_vars = true
+                out_color_id = rid
+            }
+            inst.result_id = rid
+            inst.op0 = sc
+        } else if op == OP_LOAD && wc >= 4u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // pointer id
+        } else if op == OP_STORE && wc >= 3u16 {
+            inst.op0 = words[idx + 1u64] // pointer id
+            inst.op1 = words[idx + 2u64] // value id
+        } else if op == OP_ACCESS_CHAIN && wc >= 4u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+        } else if op == OP_VECTOR_SHUFFLE && wc >= 7u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // v1
+            inst.op1 = words[idx + 4u64] // v2
+            inst.op2 = words[idx + 5u64] // c0
+            inst.op3 = words[idx + 6u64] // c1
+            inst.op4 = if wc >= 8u16 { words[idx + 7u64] } else { 0u32 } // c2
+            inst.extra_count = (wc - 5u16).to_u8()
+        } else if op == OP_CONSTANT && wc >= 4u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            let val = std.f32.from_bits(words[idx + 3u64])
+            constants[rid.to_u64()] = Vec4 { x: val, y: val, z: val, w: val }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+        } else if op == OP_CONSTANT_COMPOSITE && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            let c0 = words[idx + 3u64]
+            let c1 = words[idx + 4u64]
+            let c2 = if wc >= 6u16 { words[idx + 5u64] } else { c1 }
+            let cw = if wc >= 7u16 { constants[words[idx + 6u64].to_u64()].x } else { 1.0 }
+            constants[rid.to_u64()] = Vec4 {
+                x: constants[c0.to_u64()].x
+                y: constants[c1.to_u64()].x
+                z: constants[c2.to_u64()].x
+                w: cw
+            }
+            inst.result_id = rid
+        } else if op == OP_FUNCTION {
+            exec_start = insts.len().to_u32() + 1u32
+        } else if op == OP_EXT_INST && wc >= 6u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+            inst.op2 = words[idx + 5u64]
+            if wc >= 7u16 { inst.op3 = words[idx + 6u64] }
+            if wc >= 8u16 { inst.op4 = words[idx + 7u64] }
+            inst.extra_count = (wc - 5u16).to_u8()
+        } else if op == OP_FNEGATE && wc >= 4u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+        } else if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV ||
+                   op == OP_VECTOR_TIMES_SCALAR || op == OP_DOT ||
+                   op == OP_FORD_LESS_THAN || op == OP_FORD_GREATER_THAN) && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+        } else if op == OP_SELECT && wc >= 6u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // cond
+            inst.op1 = words[idx + 4u64] // true val
+            inst.op2 = words[idx + 5u64] // false val
+        } else if op == OP_COMPOSITE_EXTRACT && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+        } else if op == OP_COMPOSITE_CONSTRUCT && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+            if wc >= 6u16 { inst.op2 = words[idx + 5u64] }
+            if wc >= 7u16 {
+                // Handle glslang's `vec4(vec3_rgb, 1.0)` 2-operand form OR 4-scalar form
+                inst.op3 = words[idx + 6u64]
+                inst.extra_count = 4u8
+            } else if wc == 5u16 {
+                // 2-operand CompositeConstruct (e.g. OpCompositeConstruct %vec4 %vec3 %float_1)
+                inst.extra_count = 2u8
+            } else {
+                inst.extra_count = 3u8
+            }
+        }
+
+        insts.push(inst)
+        idx = idx + wc_u64
+    }
+
+    .Ok(SpirvModule {
+        version
+        generator
+        bound
+        insts
+        constants
+        has_capability_shader: has_cap
+        has_entry_fragment: has_entry
+        word_len: total.to_u32()
+        exec_start
+        in_normal_id
+        in_view_id
+        in_color_id
+        in_light_id
+        out_color_id
+        uses_io_vars
+    })
+}
+
+pub fn SpirvModule.disassemble_summary(m: SpirvModule) -> str {
+    let major = (m.version >> 16u32) & 0xFFu32
+    let minor = (m.version >> 8u32) & 0xFFu32
+    let shader_tag = if m.has_capability_shader { "Shader" } else { "Unknown" }
+    let entry_tag = if m.has_entry_fragment { "Fragment" } else { "None" }
+    let io_tag = if m.uses_io_vars { "OpDecorate+OpVar" } else { "DirectABI" }
+    "SPIR-V ${major}.${minor} | words=${m.word_len} | bound=${m.bound} | insts=${m.insts.len()} | cap=${shader_tag} | entry=${entry_tag} | io=${io_tag}"
+}
+
+priv fn pick_lane(v: Vec4, idx: u32) -> f32 {
+    match idx {
+        0u32 => v.x
+        1u32 => v.y
+        2u32 => v.z
+        _ => v.w
+    }
+}
+
+// Execute decoded SPIR-V instructions against a fragment input with zero heap allocations.
+pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput) -> Result<Vec4, SpirvError> {
+    let n_regs = vm.regs.len()
+    let c_len = m.constants.len()
+    let init_len = if n_regs < c_len { n_regs } else { c_len }
+    for i in 0..init_len {
+        vm.regs[i] = m.constants[i]
+    }
+
+    // Bind input variables (either real OpDecorate Location IDs from glslangValidator or direct ABI IDs)
+    vm.regs[m.in_normal_id.to_u64()] = Vec4.new(input.normal.x, input.normal.y, input.normal.z, 0.0)
+    vm.regs[m.in_view_id.to_u64()] = Vec4.new(input.view_dir.x, input.view_dir.y, input.view_dir.z, 0.0)
+    vm.regs[m.in_color_id.to_u64()] = Vec4.new(input.color.x, input.color.y, input.color.z, 1.0)
+    vm.regs[m.in_light_id.to_u64()] = Vec4.new(input.light_dir.x, input.light_dir.y, input.light_dir.z, 0.0)
+    if REG_IN_UV.to_u64() < n_regs && !m.uses_io_vars {
+        vm.regs[REG_IN_UV.to_u64()] = Vec4.new(input.uv.x, input.uv.y, 0.0, 0.0)
+    }
+
+    let pc: u64 = m.exec_start.to_u64()
+    let end_pc = m.insts.len()
+    let steps: u32 = 0u32
+
+    while pc < end_pc {
+        if steps >= vm.max_steps {
+            vm.steps_last = steps
+            return .Err(.FuelExceeded { limit: vm.max_steps })
+        }
+        steps = steps + 1u32
+
+        let inst = m.insts[pc]
+        let op = inst.opcode
+        if op == OP_RETURN || op == OP_FUNCTION_END {
+            break
+        } else if op == OP_LABEL || op == OP_VARIABLE {
+            // NOP at runtime (registers already allocated in flat register file)
+        } else if op == OP_LOAD {
+            vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
+        } else if op == OP_STORE {
+            vm.regs[inst.op0.to_u64()] = vm.regs[inst.op1.to_u64()]
+        } else if op == OP_ACCESS_CHAIN {
+            vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
+        } else if op == OP_FADD {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
+        } else if op == OP_FSUB {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
+        } else if op == OP_FMUL {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w)
+        } else if op == OP_FDIV {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            let bx = if b.x == 0.0 { 1.0 } else { b.x }
+            let by = if b.y == 0.0 { 1.0 } else { b.y }
+            let bz = if b.z == 0.0 { 1.0 } else { b.z }
+            let bw = if b.w == 0.0 { 1.0 } else { b.w }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(a.x / bx, a.y / by, a.z / bz, a.w / bw)
+        } else if op == OP_FNEGATE {
+            let a = vm.regs[inst.op0.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(-a.x, -a.y, -a.z, -a.w)
+        } else if op == OP_VECTOR_TIMES_SCALAR {
+            let v = vm.regs[inst.op0.to_u64()]
+            let s = vm.regs[inst.op1.to_u64()].x
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(v.x * s, v.y * s, v.z * s, v.w * s)
+        } else if op == OP_DOT {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            let d = a.x * b.x + a.y * b.y + a.z * b.z
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(d, d, d, d)
+        } else if op == OP_FORD_LESS_THAN {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            let r = if a.x < b.x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_FORD_GREATER_THAN {
+            let a = vm.regs[inst.op0.to_u64()]
+            let b = vm.regs[inst.op1.to_u64()]
+            let r = if a.x > b.x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_SELECT {
+            let c = vm.regs[inst.op0.to_u64()].x
+            let tv = vm.regs[inst.op1.to_u64()]
+            let fv = vm.regs[inst.op2.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = if c != 0.0 { tv } else { fv }
+        } else if op == OP_COMPOSITE_EXTRACT {
+            let comp = pick_lane(vm.regs[inst.op0.to_u64()], inst.op1)
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(comp, comp, comp, comp)
+        } else if op == OP_COMPOSITE_CONSTRUCT {
+            if inst.extra_count == 2u8 {
+                // `vec4(vec3_val, w)` emitted by glslangValidator!
+                let rgb = vm.regs[inst.op0.to_u64()]
+                let w = vm.regs[inst.op1.to_u64()].x
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(rgb.x, rgb.y, rgb.z, w)
+            } else {
+                let c0 = vm.regs[inst.op0.to_u64()].x
+                let c1 = vm.regs[inst.op1.to_u64()].x
+                let c2 = vm.regs[inst.op2.to_u64()].x
+                let c3 = if inst.extra_count >= 4u8 { vm.regs[inst.op3.to_u64()].x } else { 1.0 }
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(c0, c1, c2, c3)
+            }
+        } else if op == OP_VECTOR_SHUFFLE {
+            let v1 = vm.regs[inst.op0.to_u64()]
+            let v2 = vm.regs[inst.op1.to_u64()]
+            let x = if inst.op2 < 4u32 { pick_lane(v1, inst.op2) } else { pick_lane(v2, inst.op2 - 4u32) }
+            let y = if inst.op3 < 4u32 { pick_lane(v1, inst.op3) } else { pick_lane(v2, inst.op3 - 4u32) }
+            let z = if inst.op4 < 4u32 { pick_lane(v1, inst.op4) } else { pick_lane(v2, inst.op4 - 4u32) }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(x, y, z, 1.0)
+        } else if op == OP_EXT_INST {
+            let ext_op = inst.op1
+            let a = vm.regs[inst.op2.to_u64()]
+            if ext_op == GLSL_NORMALIZE {
+                let n = Vec3.normalize(Vec3.new(a.x, a.y, a.z))
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(n.x, n.y, n.z, 0.0)
+            } else if ext_op == GLSL_FCLAMP {
+                let lo = vm.regs[inst.op3.to_u64()]
+                let hi = vm.regs[inst.op4.to_u64()]
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(
+                    clamp_f32(a.x, lo.x, hi.x)
+                    clamp_f32(a.y, lo.y, hi.y)
+                    clamp_f32(a.z, lo.z, hi.z)
+                    clamp_f32(a.w, lo.w, hi.w)
+                )
+            } else if ext_op == GLSL_FABS {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.abs(a.x), std.f32.abs(a.y), std.f32.abs(a.z), std.f32.abs(a.w))
+            } else if ext_op == GLSL_POW {
+                let b = vm.regs[inst.op3.to_u64()]
+                let ax = if a.x < 0.0 { 0.0 } else { a.x }
+                let px = std.f32.pow(ax, b.x)
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(px, px, px, px)
+            } else if ext_op == GLSL_SQRT {
+                let ax = if a.x < 0.0 { 0.0 } else { a.x }
+                let sx = std.f32.sqrt(ax)
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(sx, sx, sx, sx)
+            } else if ext_op == GLSL_FMAX {
+                let b = vm.regs[inst.op3.to_u64()]
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(
+                    if a.x > b.x { a.x } else { b.x }
+                    if a.y > b.y { a.y } else { b.y }
+                    if a.z > b.z { a.z } else { b.z }
+                    if a.w > b.w { a.w } else { b.w }
+                )
+            } else if ext_op == GLSL_FMIN {
+                let b = vm.regs[inst.op3.to_u64()]
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(
+                    if a.x < b.x { a.x } else { b.x }
+                    if a.y < b.y { a.y } else { b.y }
+                    if a.z < b.z { a.z } else { b.z }
+                    if a.w < b.w { a.w } else { b.w }
+                )
+            } else if ext_op == GLSL_REFLECT {
+                let b = vm.regs[inst.op3.to_u64()]
+                let r = Vec3.reflect(Vec3.new(a.x, a.y, a.z), Vec3.new(b.x, b.y, b.z))
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(r.x, r.y, r.z, 0.0)
+            } else if ext_op == GLSL_FMIX {
+                let b = vm.regs[inst.op3.to_u64()]
+                let t = vm.regs[inst.op4.to_u64()].x
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(
+                    a.x + (b.x - a.x) * t
+                    a.y + (b.y - a.y) * t
+                    a.z + (b.z - a.z) * t
+                    a.w + (b.w - a.w) * t
+                )
+            }
+        }
+
+        pc = pc + 1u64
+    }
+
+    vm.steps_last = steps
+    .Ok(vm.regs[m.out_color_id.to_u64()])
+}
+
+priv fn push_inst(mut out: Vec<u32>, opcode: u16, word_count: u16) {
+    let hdr = (word_count.to_u32() << 16u32) | opcode.to_u32()
+    out.push(hdr)
+}
+
+// Emits a built-in spec-valid SPIR-V 1.3 binary fragment shader (used as fallback & unit tests).
+pub fn build_demo_phong_spirv() -> Vec<u32> {
+    let w: Vec<u32> = []
+    w.push(SPIRV_MAGIC)
+    w.push(SPIRV_VERSION_1_3)
+    w.push(0x5652_0001u32)
+    w.push(64u32)
+    w.push(0u32)
+
+    push_inst(mut w, OP_CAPABILITY, 2u16); w.push(CAP_SHADER)
+    push_inst(mut w, OP_EXT_INST_IMPORT, 6u16); w.push(1u32); w.push(0x4C53_4C47u32); w.push(0x6474_732Eu32); w.push(0x3035_342Eu32); w.push(0u32)
+    push_inst(mut w, OP_MEMORY_MODEL, 3u16); w.push(ADDR_MODEL_LOGICAL); w.push(MEM_MODEL_GLSL450)
+    push_inst(mut w, OP_ENTRY_POINT, 5u16); w.push(EXEC_MODEL_FRAGMENT); w.push(20u32); w.push(0x6E69_616Du32); w.push(0u32)
+
+    push_inst(mut w, OP_TYPE_VOID, 2u16); w.push(2u32)
+    push_inst(mut w, OP_TYPE_FLOAT, 3u16); w.push(3u32); w.push(32u32)
+    push_inst(mut w, OP_TYPE_VECTOR, 4u16); w.push(4u32); w.push(3u32); w.push(3u32)
+    push_inst(mut w, OP_TYPE_VECTOR, 4u16); w.push(5u32); w.push(3u32); w.push(4u32)
+    push_inst(mut w, OP_TYPE_FUNCTION, 3u16); w.push(6u32); w.push(2u32)
+
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(21u32); w.push(std.f32.to_bits(0.0))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(22u32); w.push(std.f32.to_bits(1.0))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(23u32); w.push(std.f32.to_bits(0.14))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(24u32); w.push(std.f32.to_bits(0.85))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(25u32); w.push(std.f32.to_bits(48.0))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(26u32); w.push(std.f32.to_bits(0.55))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(27u32); w.push(std.f32.to_bits(0.28))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(28u32); w.push(std.f32.to_bits(0.75))
+    push_inst(mut w, OP_CONSTANT, 4u16); w.push(3u32); w.push(29u32); w.push(std.f32.to_bits(3.0))
+
+    push_inst(mut w, OP_CONSTANT_COMPOSITE, 6u16); w.push(4u32); w.push(30u32); w.push(27u32); w.push(28u32); w.push(22u32)
+    push_inst(mut w, OP_CONSTANT_COMPOSITE, 6u16); w.push(4u32); w.push(31u32); w.push(22u32); w.push(22u32); w.push(24u32)
+
+    push_inst(mut w, OP_FUNCTION, 5u16); w.push(2u32); w.push(20u32); w.push(0u32); w.push(6u32)
+    push_inst(mut w, OP_EXT_INST, 6u16); w.push(4u32); w.push(32u32); w.push(1u32); w.push(GLSL_NORMALIZE); w.push(REG_IN_NORMAL)
+    push_inst(mut w, OP_EXT_INST, 6u16); w.push(4u32); w.push(33u32); w.push(1u32); w.push(GLSL_NORMALIZE); w.push(REG_IN_VIEW)
+    push_inst(mut w, OP_EXT_INST, 6u16); w.push(4u32); w.push(34u32); w.push(1u32); w.push(GLSL_NORMALIZE); w.push(REG_IN_LIGHT_DIR)
+    push_inst(mut w, OP_DOT, 5u16); w.push(3u32); w.push(35u32); w.push(32u32); w.push(34u32)
+    push_inst(mut w, OP_EXT_INST, 8u16); w.push(3u32); w.push(36u32); w.push(1u32); w.push(GLSL_FCLAMP); w.push(35u32); w.push(21u32); w.push(22u32)
+    push_inst(mut w, OP_FADD, 5u16); w.push(4u32); w.push(37u32); w.push(34u32); w.push(33u32)
+    push_inst(mut w, OP_EXT_INST, 6u16); w.push(4u32); w.push(38u32); w.push(1u32); w.push(GLSL_NORMALIZE); w.push(37u32)
+    push_inst(mut w, OP_DOT, 5u16); w.push(3u32); w.push(39u32); w.push(32u32); w.push(38u32)
+    push_inst(mut w, OP_EXT_INST, 8u16); w.push(3u32); w.push(40u32); w.push(1u32); w.push(GLSL_FCLAMP); w.push(39u32); w.push(21u32); w.push(22u32)
+    push_inst(mut w, OP_EXT_INST, 7u16); w.push(3u32); w.push(41u32); w.push(1u32); w.push(GLSL_POW); w.push(40u32); w.push(25u32)
+    push_inst(mut w, OP_FMUL, 5u16); w.push(3u32); w.push(42u32); w.push(41u32); w.push(24u32)
+    push_inst(mut w, OP_VECTOR_TIMES_SCALAR, 5u16); w.push(4u32); w.push(43u32); w.push(31u32); w.push(42u32)
+    push_inst(mut w, OP_FADD, 5u16); w.push(3u32); w.push(44u32); w.push(36u32); w.push(23u32)
+    push_inst(mut w, OP_VECTOR_TIMES_SCALAR, 5u16); w.push(4u32); w.push(45u32); w.push(REG_IN_COLOR); w.push(44u32)
+    push_inst(mut w, OP_DOT, 5u16); w.push(3u32); w.push(46u32); w.push(32u32); w.push(33u32)
+    push_inst(mut w, OP_EXT_INST, 8u16); w.push(3u32); w.push(47u32); w.push(1u32); w.push(GLSL_FCLAMP); w.push(46u32); w.push(21u32); w.push(22u32)
+    push_inst(mut w, OP_FSUB, 5u16); w.push(3u32); w.push(48u32); w.push(22u32); w.push(47u32)
+    push_inst(mut w, OP_EXT_INST, 7u16); w.push(3u32); w.push(49u32); w.push(1u32); w.push(GLSL_POW); w.push(48u32); w.push(29u32)
+    push_inst(mut w, OP_FMUL, 5u16); w.push(3u32); w.push(50u32); w.push(49u32); w.push(26u32)
+    push_inst(mut w, OP_VECTOR_TIMES_SCALAR, 5u16); w.push(4u32); w.push(51u32); w.push(30u32); w.push(50u32)
+    push_inst(mut w, OP_FADD, 5u16); w.push(4u32); w.push(52u32); w.push(45u32); w.push(43u32)
+    push_inst(mut w, OP_FADD, 5u16); w.push(4u32); w.push(REG_OUT_COLOR); w.push(52u32); w.push(51u32)
+    push_inst(mut w, OP_RETURN, 1u16)
+    push_inst(mut w, OP_FUNCTION_END, 1u16)
+    w
+}

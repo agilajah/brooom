@@ -1,0 +1,418 @@
+namespace brooom
+
+priv const HERO_W: u32 = 1280u32
+priv const HERO_H: u32 = 720u32
+
+priv fn make_rgba_fb(w: u32, h: u32) -> Vec<u32> {
+    let n = w.to_u64() * h.to_u64()
+    let fb = Vec.with_capacity<u32>(n)
+    for _i in 0u64..n { fb.push(0xFF000000u32) }
+    fb
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let scaled = (ns.to_f64() / 10000.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn load_spirv_shader() -> Option<SpirvModule> needs { std.sys.Fs, std.sys.Stdio } {
+    let spv_opt: Option<SpirvModule> = try {
+        let bytes = std.sys.Fs.read("target/reactor.frag.spv")?
+        match decode_spv_bytes(bytes.view_of()) {
+            .Ok(m) => {
+                std.sys.Stdio.eprintln("loaded target/reactor.frag.spv: ${SpirvModule.disassemble_summary(m)}")
+                .Some(m)
+            }
+            .Err(_) => .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match spv_opt {
+        .Some(m) => .Some(m)
+        .None => {
+            let words = build_demo_phong_spirv()
+            match SpirvModule.decode_and_validate(words.view_of()) {
+                .Ok(m) => .Some(m)
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    let verts = Vec.with_capacity<Vertex>(16000u64)
+    let indices = Vec.with_capacity<u32>(85000u64)
+    build_reactor_frame_mesh(0.65, true, mut verts, mut indices)
+
+    let spirv_mod = match load_spirv_shader() {
+        .Some(m) => m
+        .None => {
+            std.sys.Stdio.eprintln("SPIR-V load failed")
+            return
+        }
+    }
+
+    let sched = SuperTileScheduler.new(HERO_W, HERO_H)
+    let fb = make_rgba_fb(HERO_W, HERO_H)
+    let bloom = BloomBuffers.new(HERO_W, HERO_H)
+    let workers = 8u32
+    let (vp, model, eye) = build_scene_matrices(HERO_W, HERO_H, 0.65)
+
+    // 3 warmup passes so tile bins, triangle pool & CPU frequency are hot before timing!
+    let p_studio = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_STUDIO_SIMD, eye, time_s: 0.65, heatmap_split_x: -1.0 }
+    for _w in 0u32..3u32 {
+        let _ws = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_studio, .None, mut fb, workers)
+        apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.62)
+    }
+
+    // 1. Hero Reactor Core Studio PBR + HDRI Reflections + Planar Reflection + Bloom
+    let s1 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_studio, .None, mut fb, workers)
+    let c1 = SuperTileScheduler.count_worker_tiles(sched)
+    apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.62)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s1, "REACTOR PBR + BLOOM", "HDRI CHROME * PLANAR REFL * 0 ALLOC HOT LOOP", c1, SHADE_STUDIO_SIMD)
+    std.sys.Fs.write("target/hero_studio.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
+    std.sys.Stdio.eprintln("wrote target/hero_studio.png (${fmt_ms(s1.render_ns)} ms, ${s1.tri_visible}/${s1.tri_input} tris, ${s1.active_tiles}/${s1.total_tiles} tiles)")
+
+    // 2. 4-Column Diagnostic Showcase: PBR+Bloom | Wireframe | World Normals | Z-Depth
+    let p_passes = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_PASSES_SPLIT, eye, time_s: 0.65, heatmap_split_x: -1.0 }
+    let s2 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_passes, .None, mut fb, workers)
+    let c2 = SuperTileScheduler.count_worker_tiles(sched)
+    apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.28)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s2, "4-PASS DIAGNOSTIC", "PBR + WIREFRAME + NORMALS + Z-DEPTH", c2, SHADE_PASSES_SPLIT)
+    std.sys.Fs.write("target/hero_passes.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
+    std.sys.Stdio.eprintln("wrote target/hero_passes.png (${fmt_ms(s2.render_ns)} ms)")
+
+    // 3. 50/50 Split Studio PBR+Bloom vs 8-Core 32x32 Super-Tile Worker Heatmap
+    let p_heat = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_HEATMAP_SPLIT, eye, time_s: 0.65, heatmap_split_x: HERO_W.to_f32() * 0.5 }
+    let s3 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_heat, .None, mut fb, workers)
+    let c3 = SuperTileScheduler.count_worker_tiles(sched)
+    apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.56)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s3, "SUPER-TILE HEATMAP", "32X32 SUPER-TILES * 8 LOCK-FREE WORKERS", c3, SHADE_HEATMAP_SPLIT)
+    std.sys.Fs.write("target/hero_heatmap.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
+    std.sys.Stdio.eprintln("wrote target/hero_heatmap.png (${fmt_ms(s3.render_ns)} ms)")
+
+    // 4. Real GLSL -> SPIR-V (glslangValidator) binary shader VM render
+    let p_spirv = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_SPIRV_VM, eye, time_s: 0.65, heatmap_split_x: -1.0 }
+    let spv_sub = if spirv_mod.uses_io_vars {
+        "GLSLANGVALIDATOR -V * REACTOR.FRAG.SPV"
+    } else {
+        "DECODED 0X07230203 * FUEL-GUARDED SHADER VM"
+    }
+    let s4 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_spirv, .Some(spirv_mod), mut fb, workers)
+    let c4 = SuperTileScheduler.count_worker_tiles(sched)
+    apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.60)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s4, "GLSL -> SPIR-V VM", spv_sub, c4, SHADE_SPIRV_VM)
+    std.sys.Fs.write("target/hero_spirv.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
+    std.sys.Stdio.eprintln("wrote target/hero_spirv.png (${fmt_ms(s4.render_ns)} ms)")
+}
+
+priv fn run_video() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // 8.0s @ 60 FPS = 480 frames streamed directly to stdout for zero-temp-file ffmpeg piping.
+    let total_frames: u32 = 480u32
+    let verts = Vec.with_capacity<Vertex>(16000u64)
+    let indices = Vec.with_capacity<u32>(85000u64)
+    let sched = SuperTileScheduler.new(HERO_W, HERO_H)
+    let fb = make_rgba_fb(HERO_W, HERO_H)
+    let bloom = BloomBuffers.new(HERO_W, HERO_H)
+    let rgb = std.bytes.Bytes.with_capacity(HERO_W.to_u64() * HERO_H.to_u64() * 3u64)
+    let workers = 8u32
+
+    let spirv_opt: Option<SpirvModule> = load_spirv_shader()
+
+    // 3 warmup passes so tile bins, thread pool & CPU caches are hot before frame 0!
+    build_reactor_frame_mesh(0.0, true, mut verts, mut indices)
+    let (w_vp, w_model, w_eye) = build_scene_matrices(HERO_W, HERO_H, 0.0)
+    let w_params = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_STUDIO_SIMD, eye: w_eye, time_s: 0.0, heatmap_split_x: -1.0 }
+    for _w in 0u32..3u32 {
+        let _ws = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), w_vp, w_model, w_params, .None, mut fb, workers)
+        apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.62)
+    }
+
+    let t_start = std.perf.now_ns()
+
+    for frame in 0u32..total_frames {
+        let time_s = frame.to_f32() / 60.0
+        build_reactor_frame_mesh(time_s, true, mut verts, mut indices)
+        let (vp, model, eye) = build_scene_matrices(HERO_W, HERO_H, time_s)
+
+        // Choreography (8.0s):
+        // 0.0 - 2.0s: Full PBR Reactor Core (HDRI chrome + plasma + planar refl + bloom)
+        // 2.0 - 3.8s: 4-Pass Diagnostic Breakdown (PBR | Wireframe | Normals | Z-Depth)
+        // 3.8 - 6.0s: Glowing scanner sweeps into 8-core 32x32 Super-Tile Heatmap and back
+        // 6.0 - 6.9s: Genuine SPIR-V 1.3 binary shader VM
+        // 6.9 - 8.0s: Full PBR + HDR Bloom finale
+        let mode = SHADE_STUDIO_SIMD
+        let split_x: f32 = -1.0
+        let mode_label = "REACTOR PBR + BLOOM"
+        let subtitle = "HDRI CHROME * PLANAR REFL * 0 ALLOC HOT LOOP"
+        let bloom_str: f32 = 0.62
+
+        if time_s >= 2.0 && time_s < 3.8 {
+            mode = SHADE_PASSES_SPLIT
+            mode_label = "4-PASS DIAGNOSTIC"
+            subtitle = "PBR + WIREFRAME + NORMALS + Z-DEPTH"
+            bloom_str = 0.28
+        } else if time_s >= 3.8 && time_s < 6.0 {
+            mode = SHADE_HEATMAP_SPLIT
+            let u = (time_s - 3.8) / 2.2
+            let sweep = if u < 0.5 {
+                let p = u * 2.0
+                1.0 - p * p * (3.0 - 2.0 * p)
+            } else {
+                let p = (u - 0.5) * 2.0
+                p * p * (3.0 - 2.0 * p)
+            }
+            split_x = sweep * HERO_W.to_f32()
+            mode_label = "SUPER-TILE HEATMAP"
+            subtitle = "32X32 SUPER-TILES * 8 LOCK-FREE WORKERS"
+            bloom_str = 0.56
+        } else if time_s >= 6.0 && time_s < 6.9 {
+            mode = SHADE_SPIRV_VM
+            mode_label = "SPIR-V 1.3 VM"
+            subtitle = "DECODED 0X07230203 * FUEL-GUARDED SHADER VM"
+            bloom_str = 0.60
+        }
+
+        let params = FrameParams {
+            width: HERO_W
+            height: HERO_H
+            shade_mode: mode
+            eye
+            time_s
+            heatmap_split_x: split_x
+        }
+        let stats = SuperTileScheduler.render_frame(
+            mut sched,
+            verts.view_of(),
+            indices.view_of(),
+            vp,
+            model,
+            params,
+            if mode == SHADE_SPIRV_VM { spirv_opt } else { .None },
+            mut fb,
+            workers,
+        )
+        let cores = SuperTileScheduler.count_worker_tiles(sched)
+        apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, bloom_str)
+        draw_hud_with_cores(mut fb, HERO_W, HERO_H, stats, mode_label, subtitle, cores, mode)
+        write_rgba_as_rgb24(fb.view_of(), mut rgb)
+        std.sys.Stdio.write_out(rgb.view_of())?
+
+        if (frame % 60u32) == 0u32 {
+            std.sys.Stdio.eprintln("video frame ${frame}/${total_frames} (${fmt_ms(stats.render_ns)} ms)")
+        }
+    }
+    let total_ns = std.perf.now_ns() - t_start
+    std.sys.Stdio.eprintln("rendered ${total_frames} frames in ${fmt_ms(total_ns)} ms total")
+}
+
+priv fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let verts = Vec.with_capacity<Vertex>(16000u64)
+    let indices = Vec.with_capacity<u32>(85000u64)
+    build_reactor_frame_mesh(0.65, true, mut verts, mut indices)
+    let sched = SuperTileScheduler.new(HERO_W, HERO_H)
+    let fb = make_rgba_fb(HERO_W, HERO_H)
+    let bloom = BloomBuffers.new(HERO_W, HERO_H)
+    let (vp, model, eye) = build_scene_matrices(HERO_W, HERO_H, 0.65)
+    let params = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_STUDIO_SIMD, eye, time_s: 0.65, heatmap_split_x: -1.0 }
+
+    let _w1 = SuperTileScheduler.render_frame_single_threaded(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb)
+    let _w2 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb, 8u32)
+
+    let iters: u32 = 12u32
+    let t1_start = std.perf.now_ns()
+    for _i in 0u32..iters {
+        let _st = SuperTileScheduler.render_frame_single_threaded(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb)
+    }
+    let avg_1 = (std.perf.now_ns() - t1_start) / iters.to_u64()
+
+    let tm_start = std.perf.now_ns()
+    let last_mt = FrameStats {}
+    for _i in 0u32..iters {
+        last_mt = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb, 8u32)
+    }
+    let avg_mt = (std.perf.now_ns() - tm_start) / iters.to_u64()
+
+    let tb_start = std.perf.now_ns()
+    for _i in 0u32..iters {
+        apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.85)
+    }
+    let avg_bloom = (std.perf.now_ns() - tb_start) / iters.to_u64()
+
+    let fps_1 = 1.0e9 / avg_1.to_f64()
+    let fps_mt = 1.0e9 / avg_mt.to_f64()
+    let speedup = avg_1.to_f64() / avg_mt.to_f64()
+    std.sys.Stdio.eprintln("=== BROOOM Reactor Core Bench (${HERO_W}x${HERO_H}, ${last_mt.tri_visible}/${last_mt.tri_input} tris, ${last_mt.active_tiles}/${last_mt.total_tiles} tiles) ===")
+    std.sys.Stdio.eprintln("1-thread  : ${fmt_ms(avg_1)} ms/frame | ${fps_1} FPS")
+    std.sys.Stdio.eprintln("8-workers : ${fmt_ms(avg_mt)} ms/frame | ${fps_mt} FPS | speedup ${speedup}x | hot-loop allocs = ${last_mt.hot_allocs}")
+    std.sys.Stdio.eprintln("HDR Bloom : ${fmt_ms(avg_bloom)} ms/frame (320x180 2-pass separable Gaussian)")
+}
+
+@derive(Copy)
+priv struct BenchTri {
+    e0_dx: f32 = 0.0, e0_dy: f32 = 0.0, e0_c: f32 = 0.0
+    e1_dx: f32 = 0.0, e1_dy: f32 = 0.0, e1_c: f32 = 0.0
+    e2_dx: f32 = 0.0, e2_dy: f32 = 0.0, e2_c: f32 = 0.0
+    inv_area: f32 = 1.0
+    z0: f32 = 0.5, z1: f32 = 0.5, z2: f32 = 0.5
+    cr: f32 = 0.5, cg: f32 = 0.5, cb: f32 = 0.5
+}
+
+@inline
+priv fn fast_srgb_pack_blood(r: f32, g: f32, b: f32) -> u32 {
+    let rs = clamp_f32(r, 0.0, 1.0)
+    let gs = clamp_f32(g, 0.0, 1.0)
+    let bs = clamp_f32(b, 0.0, 1.0)
+    let r1 = std.f32.sqrt(rs); let r2 = std.f32.sqrt(r1); let r3 = std.f32.sqrt(r2)
+    let g1 = std.f32.sqrt(gs); let g2 = std.f32.sqrt(g1); let g3 = std.f32.sqrt(g2)
+    let b1 = std.f32.sqrt(bs); let b2 = std.f32.sqrt(b1); let b3 = std.f32.sqrt(b2)
+    let ru = clamp_f32((0.585122381 * r1 + 0.783140355 * r2 - 0.368262736 * r3) * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let gu = clamp_f32((0.585122381 * g1 + 0.783140355 * g2 - 0.368262736 * g3) * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let bu = clamp_f32((0.585122381 * b1 + 0.783140355 * b2 - 0.368262736 * b3) * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    ru | (gu << 8u32) | (bu << 16u32) | 0xFF00_0000u32
+}
+
+@inline
+priv fn simd_srgb_ch_blood(v: simd<f32, 4>) -> simd<u32, 4> {
+    let c = std.simd.f32x4.clamp(v, 0.0, 1.0)
+    let s1 = std.simd.f32x4.sqrt(c)
+    let s2 = std.simd.f32x4.sqrt(s1)
+    let s3 = std.simd.f32x4.sqrt(s2)
+    let s = std.simd.f32x4.fma(s3, std.simd.f32x4.splat(-0.368262736),
+        std.simd.f32x4.fma(s2, std.simd.f32x4.splat(0.783140355), std.simd.f32x4.mul(s1, std.simd.f32x4.splat(0.585122381))))
+    std.simd.f32x4.to_u32(std.simd.f32x4.clamp(std.simd.f32x4.fma(s, std.simd.f32x4.splat(255.0), std.simd.f32x4.splat(0.5)), 0.0, 255.0))
+}
+
+priv fn rast_tile_bench_blood(tris: [BenchTri], mut color: [u32], mut depth: [f32]) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let lanes = std.simd.f32x4.from_array([0.5, 1.5, 2.5, 3.5])
+
+    for i in 0u64..1024u64 { color[i] = 0xFF00_0000u32; depth[i] = 1.0 }
+
+    for t in 0..tris.len() {
+        let tr = tris[t]
+        let dx0 = std.simd.f32x4.splat(tr.e0_dx)
+        let dx1 = std.simd.f32x4.splat(tr.e1_dx)
+        let dx2 = std.simd.f32x4.splat(tr.e2_dx)
+        let inv_a = std.simd.f32x4.splat(tr.inv_area)
+        let z0 = std.simd.f32x4.splat(tr.z0)
+        let z1 = std.simd.f32x4.splat(tr.z1)
+        let z2 = std.simd.f32x4.splat(tr.z2)
+        let s0 = std.simd.f32x4.splat(tr.e0_dx * 4.0)
+        let s1 = std.simd.f32x4.splat(tr.e1_dx * 4.0)
+        let s2 = std.simd.f32x4.splat(tr.e2_dx * 4.0)
+
+        for py in 0u32..32u32 {
+            let fy = py.to_f32() + 0.5
+            let e0 = std.simd.f32x4.fma(dx0, lanes, std.simd.f32x4.splat(tr.e0_dy * fy + tr.e0_c))
+            let e1 = std.simd.f32x4.fma(dx1, lanes, std.simd.f32x4.splat(tr.e1_dy * fy + tr.e1_c))
+            let e2 = std.simd.f32x4.fma(dx2, lanes, std.simd.f32x4.splat(tr.e2_dy * fy + tr.e2_c))
+            let row = (py * 32u32).to_u64()
+
+            let px: u32 = 0u32
+            while px < 32u32 {
+                let m = (e0 >= zero) & (e1 >= zero) & (e2 >= zero)
+                if std.simd.boolx4.bitmask(m) != 0u32 {
+                    let w0 = std.simd.f32x4.mul(e0, inv_a)
+                    let w1 = std.simd.f32x4.mul(e1, inv_a)
+                    let w2 = std.simd.f32x4.mul(e2, inv_a)
+                    let z = std.simd.f32x4.fma(w0, z0, std.simd.f32x4.fma(w1, z1, std.simd.f32x4.mul(w2, z2)))
+                    let idx = row + px.to_u64()
+                    let old_d = std.simd.f32x4.load_slice(depth, idx)
+                    let zp = m & (z >= zero) & (z <= one) & (z < old_d)
+                    let zm = std.simd.boolx4.bitmask(zp)
+                    if zm != 0u32 {
+                        std.simd.f32x4.store_slice(std.simd.f32x4.select(zp, z, old_d), mut depth, idx)
+                        let cr4 = std.simd.f32x4.splat(tr.cr)
+                        let cg4 = std.simd.f32x4.splat(tr.cg)
+                        let cb4 = std.simd.f32x4.splat(tr.cb)
+                        let ru = std.simd.u32x4.to_array(simd_srgb_ch_blood(std.simd.f32x4.fma(cg4, w1, std.simd.f32x4.mul(cr4, w0))))
+                        let gu = std.simd.u32x4.to_array(simd_srgb_ch_blood(std.simd.f32x4.fma(cb4, w2, std.simd.f32x4.mul(cg4, w1))))
+                        let bu = std.simd.u32x4.to_array(simd_srgb_ch_blood(std.simd.f32x4.fma(cr4, w0, std.simd.f32x4.mul(cb4, w2))))
+                        for l in 0u32..4u32 {
+                            if (zm & (1u32 << l)) != 0u32 {
+                                let lu = l.to_u64()
+                                color[idx + lu] = ru[lu] | (gu[lu] << 8u32) | (bu[lu] << 16u32) | 0xFF00_0000u32
+                            }
+                        }
+                    }
+                }
+                e0 = std.simd.f32x4.add(e0, s0)
+                e1 = std.simd.f32x4.add(e1, s1)
+                e2 = std.simd.f32x4.add(e2, s2)
+                px = px + 4u32
+            }
+        }
+    }
+}
+
+priv fn run_bench_compare() needs { std.sys.Stdio } {
+    let n: i32 = 64i32
+    let iters: u32 = 4000u32
+    let tris: Vec<BenchTri> = []
+    for i in 0i32..n {
+        let off = (i % 8i32).to_f32() * 1.1
+        let x0 = 16.0 + (off - 4.0) * 0.6
+        let y0 = 2.0 + (i / 8i32).to_f32() * 0.5
+        let x1 = 29.0 - (i % 5i32).to_f32() * 0.8
+        let y1 = 29.0 - (i % 4i32).to_f32() * 0.7
+        let x2 = 3.0 + (i % 6i32).to_f32() * 0.7
+        let y2 = 28.0 - (i % 3i32).to_f32() * 0.9
+        let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        tris.push(BenchTri {
+            e0_dx: y1 - y2, e0_dy: x2 - x1, e0_c: x1 * y2 - x2 * y1
+            e1_dx: y2 - y0, e1_dy: x0 - x2, e1_c: x2 * y0 - x0 * y2
+            e2_dx: y0 - y1, e2_dy: x1 - x0, e2_c: x0 * y1 - x1 * y0
+            inv_area: 1.0 / area
+            z0: 0.25 + (n - i).to_f32() * 0.008
+            z1: 0.26 + (n - i).to_f32() * 0.008
+            z2: 0.24 + (n - i).to_f32() * 0.008
+            cr: 0.2 + 0.01 * i.to_f32()
+            cg: 0.3 + 0.008 * (n - i).to_f32()
+            cb: 0.65
+        })
+    }
+    let color: Vec<u32> = []
+    let depth: Vec<f32> = []
+    for _i in 0u64..1024u64 { color.push(0u32); depth.push(1.0) }
+    for _i in 0u32..100u32 { rast_tile_bench_blood(tris.view_of(), mut color, mut depth) }
+    let t0 = std.perf.now_ns()
+    for _i in 0u32..iters { rast_tile_bench_blood(tris.view_of(), mut color, mut depth) }
+    let dt = std.perf.now_ns() - t0
+    let csum: u64 = 0u64
+    for i in 0u64..1024u64 { csum = csum + color[i].to_u64() }
+    let us = dt.to_f64() / iters.to_f64() / 1000.0
+    let mpix = (1024.0 * 1000.0) / (dt.to_f64() / iters.to_f64())
+    std.sys.Stdio.eprintln("Blood SIMD (0 unsafe)  : ${us} us/tile | ${mpix} MPix/s (64 overlapping tris) | checksum=${csum}")
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let args = std.os.args()
+            let cmd: str = if args.len() > 0u64 { args[0u64].clone() } else { "still" }
+            try {
+                if cmd == "still" {
+                    run_still()?
+                } else if cmd == "video" {
+                    run_video()?
+                } else if cmd == "bench" {
+                    run_bench()
+                } else if cmd == "bench-compare" {
+                    run_bench_compare()
+                } else {
+                    std.sys.Stdio.eprintln("usage: brooom [still | video | bench | bench-compare]")
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("brooom io error")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,294 @@
+namespace brooom
+
+// Disjoint 32x32 tile surface owned by a single worker during parallel execution.
+pub struct TileSurface {
+    pub tile_x: u32 = 0u32
+    pub tile_y: u32 = 0u32
+    pub worker_slot: u32 = 0u32
+    pub bin: Vec<u32> = []
+    pub color: Vec<u32> = []
+    pub depth: Vec<f32> = []
+}
+
+pub fn TileSurface.new(tile_x: u32, tile_y: u32) -> TileSurface {
+    let color = Vec.with_capacity<u32>(TILE_PIXELS)
+    let depth = Vec.with_capacity<f32>(TILE_PIXELS)
+    for _i in 0u64..TILE_PIXELS {
+        color.push(0xFF000000u32)
+        depth.push(1.0)
+    }
+    TileSurface {
+        tile_x
+        tile_y
+        worker_slot: 0u32
+        bin: Vec.with_capacity<u32>(64u64)
+        color
+        depth
+    }
+}
+
+pub struct SuperTileScheduler {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub tiles_x: u32 = 0u32
+    pub tiles_y: u32 = 0u32
+    pub tiles: Vec<TileSurface> = []
+    pub tri_pool: Vec<TriSetup> = []
+}
+
+pub fn SuperTileScheduler.new(width: u32, height: u32) -> SuperTileScheduler {
+    let tiles_x = (width + TILE_SIZE - 1u32) / TILE_SIZE
+    let tiles_y = (height + TILE_SIZE - 1u32) / TILE_SIZE
+    let total = (tiles_x * tiles_y).to_u64()
+    let tiles = Vec.with_capacity<TileSurface>(total)
+    for ty in 0u32..tiles_y {
+        for tx in 0u32..tiles_x {
+            tiles.push(TileSurface.new(tx, ty))
+        }
+    }
+    SuperTileScheduler {
+        width
+        height
+        tiles_x
+        tiles_y
+        tiles
+        tri_pool: Vec.with_capacity<TriSetup>(16384u64)
+    }
+}
+
+// Clear bins and coarse-bin every visible triangle into overlapping 32x32 tiles.
+priv fn bin_triangles(mut s: SuperTileScheduler) -> u32 {
+    for ti in 0..s.tiles.len() {
+        s.tiles[ti].bin.clear()
+    }
+
+    let max_tx = s.tiles_x - 1u32
+    let max_ty = s.tiles_y - 1u32
+    let tx_u64 = s.tiles_x.to_u64()
+
+    for tri_i in 0..s.tri_pool.len() {
+        let tri = s.tri_pool[tri_i]
+        let tmin_x = tri.min_x / TILE_SIZE
+        let tmin_y = tri.min_y / TILE_SIZE
+        let tmax_x_raw = (tri.max_x - 1u32) / TILE_SIZE
+        let tmax_y_raw = (tri.max_y - 1u32) / TILE_SIZE
+        let tmax_x = if tmax_x_raw > max_tx { max_tx } else { tmax_x_raw }
+        let tmax_y = if tmax_y_raw > max_ty { max_ty } else { tmax_y_raw }
+        let tri_id = tri_i.to_u32()
+
+        for ty in tmin_y..=tmax_y {
+            let row = ty.to_u64() * tx_u64
+            for tx in tmin_x..=tmax_x {
+                s.tiles[row + tx.to_u64()].bin.push(tri_id)
+            }
+        }
+    }
+
+    let active: u32 = 0u32
+    for ti in 0..s.tiles.len() {
+        if s.tiles[ti].bin.len() > 0u64 {
+            active = active + 1u32
+        }
+    }
+    active
+}
+
+// Copy finished 32x32 tile color buffers into the linear RGBA framebuffer in parallel bands.
+priv fn blit_tiles_to_fb_parallel(
+    tiles: [TileSurface],
+    tiles_x: u32,
+    width: u32,
+    height: u32,
+    mut fb: [u32],
+) needs { std.tasks.Tasks } {
+    let w_u64 = width.to_u64()
+    let band_px = TILE_SIZE.to_u64() * w_u64
+    let tx_u64 = tiles_x.to_u64()
+    std.tasks.par_for_chunks_mut(mut fb, band_px) { ty_u64, mut band =>
+        let oy = ty_u64.to_u32() * TILE_SIZE
+        let copy_h = if oy + TILE_SIZE > height { height - oy } else { TILE_SIZE }
+        let row_tile_base = ty_u64 * tx_u64
+        for tx in 0u32..tiles_x {
+            let t = tiles[row_tile_base + tx.to_u64()]
+            let ox = tx * TILE_SIZE
+            let copy_w = if ox + TILE_SIZE > width { width - ox } else { TILE_SIZE }
+            for ly in 0u32..copy_h {
+                let dst_row = ly.to_u64() * w_u64 + ox.to_u64()
+                let src_row = (ly * TILE_SIZE).to_u64()
+                for lx in 0u32..copy_w {
+                    band[dst_row + lx.to_u64()] = t.color[src_row + lx.to_u64()]
+                }
+            }
+        }
+    }
+}
+
+priv fn blit_tiles_to_fb(tiles: [TileSurface], width: u32, height: u32, mut fb: [u32]) {
+    let w_u64 = width.to_u64()
+    for ti in 0..tiles.len() {
+        let t = tiles[ti]
+        let ox = t.tile_x * TILE_SIZE
+        let oy = t.tile_y * TILE_SIZE
+        let copy_w = if ox + TILE_SIZE > width { width - ox } else { TILE_SIZE }
+        let copy_h = if oy + TILE_SIZE > height { height - oy } else { TILE_SIZE }
+
+        for ly in 0u32..copy_h {
+            let dst_row = (oy + ly).to_u64() * w_u64 + ox.to_u64()
+            let src_row = (ly * TILE_SIZE).to_u64()
+            for lx in 0u32..copy_w {
+                fb[dst_row + lx.to_u64()] = t.color[src_row + lx.to_u64()]
+            }
+        }
+    }
+}
+
+priv fn shade_single_tile(
+    mut tile: TileSurface,
+    tris_view: [TriSetup],
+    params: FrameParams,
+    wid: u32,
+    spirv_opt: Option<SpirvModule>,
+    mut vm: SpirvVm,
+) {
+    let tx = tile.tile_x
+    let ty = tile.tile_y
+    let bin_len = tile.bin.len().to_u32()
+    tile.worker_slot = wid
+
+    let color_buf = std.mem.take(mut tile.color)
+    let depth_buf = std.mem.take(mut tile.depth)
+    let bin_buf = std.mem.take(mut tile.bin)
+
+    clear_tile_background(mut color_buf, mut depth_buf, tx, ty, params, wid, bin_len)
+    if bin_len > 0u32 {
+        rasterize_tile_simd(
+            tris_view,
+            bin_buf.view_of(),
+            tx,
+            ty,
+            params,
+            wid,
+            mut color_buf,
+            mut depth_buf,
+            spirv_opt,
+            mut vm,
+        )
+    }
+
+    tile.color = move color_buf
+    tile.depth = move depth_buf
+    tile.bin = move bin_buf
+}
+
+pub fn SuperTileScheduler.render_frame(
+    mut s: SuperTileScheduler,
+    verts: [Vertex],
+    indices: [u32],
+    mvp: Mat4,
+    model: Mat4,
+    params: FrameParams,
+    spirv_opt: Option<SpirvModule>,
+    mut fb: [u32],
+    worker_count: u32,
+) -> FrameStats needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let allocs0 = std.perf.heap_allocs()
+
+    setup_triangles(verts, indices, mvp, model, s.width, s.height, mut s.tri_pool)
+    let active_tiles = bin_triangles(mut s)
+    let total_tiles = s.tiles.len().to_u32()
+
+    let w_cnt = if worker_count == 0u32 { 1u32 } else { worker_count }
+    // Chunk size balances load across cores cleanly for the super-tile heatmap.
+    let chunk_u64 = if total_tiles <= w_cnt {
+        1u64
+    } else {
+        let raw = ((total_tiles + (w_cnt * 4u32) - 1u32) / (w_cnt * 4u32)).to_u64()
+        if raw < 4u64 { 4u64 } else { raw }
+    }
+
+    let tris_view: [TriSetup] = s.tri_pool.view_of()
+    let bound_for_vm = match spirv_opt {
+        .Some(m) => m.bound
+        .None => 0u32
+    }
+
+    std.tasks.par_for_chunks_mut(mut s.tiles, chunk_u64) { chunk_idx, mut slice =>
+        let wid = (chunk_idx % w_cnt.to_u64()).to_u32()
+        let vm = if params.shade_mode == SHADE_SPIRV_VM && bound_for_vm > 0u32 {
+            SpirvVm.new(bound_for_vm, SPIRV_DEFAULT_FUEL)
+        } else {
+            SpirvVm.new(0u32, 0u32)
+        }
+        for i in 0..slice.len() {
+            shade_single_tile(mut slice[i], tris_view, params, wid, spirv_opt, mut vm)
+        }
+    }
+
+    blit_tiles_to_fb_parallel(s.tiles.view_of(), s.tiles_x, s.width, s.height, mut fb)
+    let dt = std.perf.now_ns() - t0
+    let allocs_delta = std.perf.heap_allocs() - allocs0
+
+    FrameStats {
+        width: s.width
+        height: s.height
+        tri_input: (indices.len() / 3u64).to_u32()
+        tri_visible: s.tri_pool.len().to_u32()
+        active_tiles
+        total_tiles
+        worker_threads: w_cnt
+        render_ns: dt
+        hot_allocs: allocs_delta
+    }
+}
+
+pub fn SuperTileScheduler.count_worker_tiles(s: SuperTileScheduler) -> [u32; 8] {
+    let counts: [u32; 8] = [0u32; 8]
+    for i in 0..s.tiles.len() {
+        if s.tiles[i].bin.len() > 0u64 {
+            let slot = (s.tiles[i].worker_slot % 8u32).to_u64()
+            counts[slot] = counts[slot] + 1u32
+        }
+    }
+    counts
+}
+
+pub fn SuperTileScheduler.render_frame_single_threaded(
+    mut s: SuperTileScheduler,
+    verts: [Vertex],
+    indices: [u32],
+    mvp: Mat4,
+    model: Mat4,
+    params: FrameParams,
+    spirv_opt: Option<SpirvModule>,
+    mut fb: [u32],
+) -> FrameStats {
+    let t0 = std.perf.now_ns()
+    setup_triangles(verts, indices, mvp, model, s.width, s.height, mut s.tri_pool)
+    let active_tiles = bin_triangles(mut s)
+    let total_tiles = s.tiles.len().to_u32()
+
+    let vm = match spirv_opt {
+        .Some(m) if params.shade_mode == SHADE_SPIRV_VM => SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
+        _ => SpirvVm.new(0u32, 0u32)
+    }
+    let tris_view: [TriSetup] = s.tri_pool.view_of()
+
+    for i in 0..s.tiles.len() {
+        shade_single_tile(mut s.tiles[i], tris_view, params, 0u32, spirv_opt, mut vm)
+    }
+
+    blit_tiles_to_fb(s.tiles.view_of(), s.width, s.height, mut fb)
+    let dt = std.perf.now_ns() - t0
+    FrameStats {
+        width: s.width
+        height: s.height
+        tri_input: (indices.len() / 3u64).to_u32()
+        tri_visible: s.tri_pool.len().to_u32()
+        active_tiles
+        total_tiles
+        worker_threads: 1u32
+        render_ns: dt
+        hot_allocs: 0u64
+    }
+}

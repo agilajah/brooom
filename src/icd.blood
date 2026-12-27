@@ -1,0 +1,348 @@
+namespace brooom
+
+// C-ABI Vulkan 1.4 ICD entrypoints exported from libvulkan_brooom.dylib.
+
+extern service BrooomShim {
+    fn init(width: u32, height: u32, budget_cap: u64) -> i32 = "brooom_shim_init"
+    fn destroy() = "brooom_shim_destroy"
+    fn write_fb(src: [u32]) = "brooom_shim_write_fb"
+    fn read_fb(mut dst: [u32]) -> u32 = "brooom_shim_read_fb"
+    fn set_stats(
+        width: u32,
+        height: u32,
+        tri_input: u32,
+        tri_visible: u32,
+        active_tiles: u32,
+        total_tiles: u32,
+        worker_threads: u32,
+        render_ns: u64,
+        hot_allocs: u64,
+    ) = "brooom_shim_set_stats"
+    fn set_flags(shader_loaded: u32, cmd_recording: u32, cmd_draw_count: u32, shade_mode: u32) = "brooom_shim_set_flags"
+    fn get_u32(field: u32) -> u32 = "brooom_shim_get_u32"
+    fn get_u64(field: u32) -> u64 = "brooom_shim_get_u64"
+    fn try_budget_alloc(bytes: u64) -> i32 = "brooom_shim_try_budget_alloc"
+    fn budget_free(bytes: u64) = "brooom_shim_budget_free"
+    fn loader_negotiate(ver_ptr: std.ffi.MutPtr<u32>) -> i32 = "brooom_loader_negotiate"
+    fn loader_get_inst_proc(instance_raw: u64, name_raw: u64) -> u64 = "brooom_loader_get_inst_proc"
+    fn loader_get_pd_proc(instance_raw: u64, name_raw: u64) -> u64 = "brooom_loader_get_pd_proc"
+}
+
+@repr(C)
+pub struct BrooomFrameStatsC {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub tri_input: u32 = 0u32
+    pub tri_visible: u32 = 0u32
+    pub active_tiles: u32 = 0u32
+    pub total_tiles: u32 = 0u32
+    pub worker_threads: u32 = 1u32
+    pub shade_mode: u32 = 0u32
+    pub render_ns: u64 = 0u64
+    pub hot_allocs: u64 = 0u64
+    pub budget_cap: u64 = 0u64
+    pub budget_used: u64 = 0u64
+    pub rejected_oom: u64 = 0u64
+}
+
+@export("brooom_demo_create_instance")
+pub fn c_vkCreateInstance(api_version: u32, mut out_instance: [u64]) -> i32 {
+    if out_instance.len() == 0u64 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    if api_version < (1u32 << 22u32) {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    out_instance[0u64] = GenHandle.pack_u64(GenHandle { index: 1u32, generation: 1u32 })
+    VK_SUCCESS
+}
+
+@export("brooom_demo_destroy_instance")
+pub fn c_vkDestroyInstance(_instance: u64) {
+    // Stateless instance handle
+}
+
+@export("brooom_demo_create_device")
+pub fn c_vkCreateDevice(width: u32, height: u32, budget_cap_bytes: u64, mut out_device: [u64]) -> i32 needs { BrooomShim } {
+    if out_device.len() == 0u64 || width == 0u32 || height == 0u32 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    let cap = if budget_cap_bytes == 0u64 { DEFAULT_BUDGET_BYTES } else { budget_cap_bytes }
+    let r = BrooomShim.init(width, height, cap)
+    if r != VK_SUCCESS {
+        return r
+    }
+    out_device[0u64] = GenHandle.pack_u64(GenHandle { index: 1u32, generation: 1u32 })
+    VK_SUCCESS
+}
+
+@export("brooom_demo_destroy_device")
+pub fn c_vkDestroyDevice(_device: u64) needs { BrooomShim } {
+    BrooomShim.destroy()
+}
+
+@export("brooom_demo_create_shader")
+pub fn c_vkCreateShaderModule(words: [u32], mut out_module: [u64]) -> i32 needs { BrooomShim } {
+    if out_module.len() == 0u64 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    match SpirvModule.decode_and_validate(words) {
+        .Ok(_) => {
+            let r = BrooomShim.try_budget_alloc(words.len() * 4u64)
+            if r != VK_SUCCESS { return r }
+            BrooomShim.set_flags(1u32, BrooomShim.get_u32(9u32), BrooomShim.get_u32(10u32), BrooomShim.get_u32(7u32))
+            out_module[0u64] = GenHandle.pack_u64(GenHandle { index: 1u32, generation: 1u32 })
+            VK_SUCCESS
+        }
+        .Err(_) => VK_ERROR_INVALID_SHADER_NV
+    }
+}
+
+@export("brooom_demo_destroy_shader")
+pub fn c_vkDestroyShaderModule(_module: u64) needs { BrooomShim } {
+    BrooomShim.set_flags(0u32, BrooomShim.get_u32(9u32), BrooomShim.get_u32(10u32), BrooomShim.get_u32(7u32))
+}
+
+@export("brooom_demo_create_buffer")
+pub fn c_vkCreateBuffer(size_bytes: u64, mut out_buffer: [u64]) -> i32 needs { BrooomShim } {
+    if out_buffer.len() == 0u64 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    let r = BrooomShim.try_budget_alloc(size_bytes)
+    if r != VK_SUCCESS { return r }
+    out_buffer[0u64] = GenHandle.pack_u64(GenHandle { index: 2u32, generation: 1u32 })
+    VK_SUCCESS
+}
+
+@export("brooom_demo_destroy_buffer")
+pub fn c_vkDestroyBuffer(_buffer: u64, size_bytes: u64) needs { BrooomShim } {
+    BrooomShim.budget_free(size_bytes)
+}
+
+@export("brooom_demo_begin_cmd")
+pub fn c_vkBeginCommandBuffer() needs { BrooomShim } {
+    BrooomShim.set_flags(BrooomShim.get_u32(8u32), 1u32, 0u32, BrooomShim.get_u32(7u32))
+}
+
+@export("brooom_demo_bind_pipeline")
+pub fn c_vkCmdBindPipeline(shade_mode: u32) needs { BrooomShim } {
+    BrooomShim.set_flags(BrooomShim.get_u32(8u32), BrooomShim.get_u32(9u32), BrooomShim.get_u32(10u32), shade_mode)
+}
+
+@export("brooom_demo_draw")
+pub fn c_vkCmdDraw() needs { BrooomShim } {
+    let draws = BrooomShim.get_u32(10u32) + 1u32
+    BrooomShim.set_flags(BrooomShim.get_u32(8u32), BrooomShim.get_u32(9u32), draws, BrooomShim.get_u32(7u32))
+}
+
+@export("brooom_demo_end_cmd")
+pub fn c_vkEndCommandBuffer() needs { BrooomShim } {
+    BrooomShim.set_flags(BrooomShim.get_u32(8u32), 0u32, BrooomShim.get_u32(10u32), BrooomShim.get_u32(7u32))
+}
+
+@export("brooom_demo_queue_submit")
+pub fn c_vkQueueSubmit(time_s: f32) -> i32 needs { BrooomShim } {
+    let width = BrooomShim.get_u32(0u32)
+    let height = BrooomShim.get_u32(1u32)
+    let shade_mode = BrooomShim.get_u32(7u32)
+    let draws = BrooomShim.get_u32(10u32)
+    if width == 0u32 || height == 0u32 || draws == 0u32 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+
+    let scene = build_hero_scene()
+    let (mvp, model, eye) = build_scene_matrices(width, height, time_s)
+    let split_x = if shade_mode == SHADE_HEATMAP_SPLIT { width.to_f32() * 0.5 } else { -1.0 }
+    let params = FrameParams {
+        width
+        height
+        shade_mode
+        eye
+        time_s
+        heatmap_split_x: split_x
+    }
+
+    let spirv_opt: Option<SpirvModule> = if shade_mode == SHADE_SPIRV_VM {
+        let words = build_demo_phong_spirv()
+        match SpirvModule.decode_and_validate(words.view_of()) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
+    let px_count = width.to_u64() * height.to_u64()
+    let fb = Vec.with_capacity<u32>(px_count)
+    for _i in 0u64..px_count { fb.push(0xFF000000u32) }
+
+    let sched = SuperTileScheduler.new(width, height)
+    let bloom = BloomBuffers.new(width, height)
+    let stats = SuperTileScheduler.render_frame_single_threaded(
+        mut sched,
+        scene.verts.view_of(),
+        scene.indices.view_of(),
+        mvp,
+        model,
+        params,
+        spirv_opt,
+        mut fb,
+    )
+    apply_bloom_and_vignette_single(mut fb, width, height, mut bloom, 0.58)
+
+    let mode_label = match shade_mode {
+        SHADE_HEATMAP_SPLIT => "SUPER-TILE HEATMAP"
+        SHADE_SPIRV_VM => "SPIR-V 1.3 VM"
+        SHADE_PASSES_SPLIT => "4-PASS DIAGNOSTIC"
+        _ => "REACTOR PBR + BLOOM"
+    }
+    draw_hud(mut fb, width, height, stats, mode_label, "C-ABI ICD * LIBVULKAN_BROOOM.DYLIB")
+
+    // Copy rendered pixels into C-owned framebuffer buffer (safe slice copy, zero std.Unsafe!).
+    BrooomShim.write_fb(fb.view_of())
+
+    BrooomShim.set_stats(
+        stats.width,
+        stats.height,
+        stats.tri_input,
+        stats.tri_visible,
+        stats.active_tiles,
+        stats.total_tiles,
+        stats.worker_threads,
+        stats.render_ns,
+        stats.hot_allocs,
+    )
+    VK_SUCCESS
+}
+
+@export("brooom_read_framebuffer_rgba")
+pub fn c_brooom_read_framebuffer_rgba(mut out_rgba: [u32]) -> u32 needs { BrooomShim } {
+    BrooomShim.read_fb(mut out_rgba)
+}
+
+@export("brooom_get_stats")
+pub fn c_brooom_get_stats(mut out_stats: [BrooomFrameStatsC]) -> i32 needs { BrooomShim } {
+    if out_stats.len() == 0u64 {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+    out_stats[0u64] = BrooomFrameStatsC {
+        width: BrooomShim.get_u32(0u32)
+        height: BrooomShim.get_u32(1u32)
+        tri_input: BrooomShim.get_u32(2u32)
+        tri_visible: BrooomShim.get_u32(3u32)
+        active_tiles: BrooomShim.get_u32(4u32)
+        total_tiles: BrooomShim.get_u32(5u32)
+        worker_threads: BrooomShim.get_u32(6u32)
+        shade_mode: BrooomShim.get_u32(7u32)
+        render_ns: BrooomShim.get_u64(0u32)
+        hot_allocs: BrooomShim.get_u64(1u32)
+        budget_cap: BrooomShim.get_u64(2u32)
+        budget_used: BrooomShim.get_u64(3u32)
+        rejected_oom: BrooomShim.get_u64(4u32)
+    }
+    VK_SUCCESS
+}
+
+@export("brooom_api_version")
+pub fn c_brooom_api_version() -> u32 {
+    VK_API_VERSION_1_4
+}
+
+@export("brooom_budget_cap")
+pub fn c_brooom_budget_cap() -> u64 {
+    DEFAULT_BUDGET_BYTES
+}
+
+@export("brooom_device_name")
+pub fn c_brooom_device_name(mut out_bytes: [u8]) -> u32 {
+    let name: [u8] = "BROOOM (Software Vulkan 1.4, Blood 0.0.19)"
+    let n = if name.len() < out_bytes.len() { name.len() } else { out_bytes.len() }
+    for i in 0u64..n {
+        out_bytes[i] = name[i]
+    }
+    n.to_u32()
+}
+
+// Official Khronos ICD Loader v7 exports (visible to libvulkan.1.dylib / vulkaninfo!)
+@export("vk_icdNegotiateLoaderICDInterfaceVersion")
+pub fn c_vk_icdNegotiateLoaderICDInterfaceVersion(ver_ptr: std.ffi.MutPtr<u32>) -> i32 needs { BrooomShim } {
+    BrooomShim.loader_negotiate(ver_ptr)
+}
+
+@export("vk_icdGetInstanceProcAddr")
+pub fn c_vk_icdGetInstanceProcAddr(instance_raw: u64, name_raw: u64) -> u64 needs { BrooomShim } {
+    BrooomShim.loader_get_inst_proc(instance_raw, name_raw)
+}
+
+@export("vk_icdGetPhysicalDeviceProcAddr")
+pub fn c_vk_icdGetPhysicalDeviceProcAddr(instance_raw: u64, name_raw: u64) -> u64 needs { BrooomShim } {
+    BrooomShim.loader_get_pd_proc(instance_raw, name_raw)
+}
+
+// Backend entrypoints invoked by the standard Khronos Vulkan draw path in src/icd_vk_loader.c.
+@export("brooom_real_vk_validate_spv")
+pub fn c_brooom_real_vk_validate_spv(words: [u32]) -> i32 {
+    match SpirvModule.decode_and_validate(words) {
+        .Ok(_) => VK_SUCCESS
+        .Err(_) => VK_ERROR_INVALID_SHADER_NV
+    }
+}
+
+@export("brooom_real_vk_submit_draw")
+pub fn c_brooom_real_vk_submit_draw(
+    width: u32,
+    height: u32,
+    time_s: f32,
+    shade_mode: u32,
+    spv_words: [u32],
+    mut out_rgba: [u32],
+) -> i32 {
+    let px_count = width.to_u64() * height.to_u64()
+    if width == 0u32 || height == 0u32 || out_rgba.len() < px_count {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+
+    let scene = build_hero_scene()
+    let (vp, model, eye) = build_scene_matrices(width, height, time_s)
+    let split_x = if shade_mode == SHADE_HEATMAP_SPLIT { width.to_f32() * 0.5 } else { -1.0 }
+    let params = FrameParams {
+        width
+        height
+        shade_mode
+        eye
+        time_s
+        heatmap_split_x: split_x
+    }
+
+    let spirv_opt: Option<SpirvModule> = if shade_mode == SHADE_SPIRV_VM && spv_words.len() >= 5u64 {
+        match SpirvModule.decode_and_validate(spv_words) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+
+    let sched = SuperTileScheduler.new(width, height)
+    let bloom = BloomBuffers.new(width, height)
+    let stats = SuperTileScheduler.render_frame_single_threaded(
+        mut sched,
+        scene.verts.view_of(),
+        scene.indices.view_of(),
+        vp,
+        model,
+        params,
+        spirv_opt,
+        mut out_rgba,
+    )
+    apply_bloom_and_vignette_single(mut out_rgba, width, height, mut bloom, 0.60)
+
+    let mode_label = match shade_mode {
+        SHADE_HEATMAP_SPLIT => "SUPER-TILE HEATMAP"
+        SHADE_SPIRV_VM => "GLSL -> SPIR-V VM"
+        SHADE_PASSES_SPLIT => "4-PASS DIAGNOSTIC"
+        _ => "REACTOR PBR + BLOOM"
+    }
+    draw_hud(mut out_rgba, width, height, stats, mode_label, "REAL VULKAN APP * LIBVULKAN.1.DYLIB")
+    VK_SUCCESS
+}
