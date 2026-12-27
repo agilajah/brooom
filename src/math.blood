@@ -155,6 +155,21 @@ pub fn Mat4.rotate_z(rad: f32) -> Mat4 {
     }
 }
 
+pub fn Mat4.ortho(left: f32, right: f32, bottom: f32, top: f32, znear: f32, zfar: f32) -> Mat4 {
+    let inv_rl = 1.0 / (right - left)
+    let inv_tb = 1.0 / (top - bottom)
+    let inv_nf = 1.0 / (znear - zfar)
+    Mat4 {
+        m0: 2.0 * inv_rl
+        m5: 2.0 * inv_tb
+        m10: inv_nf
+        m12: -(right + left) * inv_rl
+        m13: -(top + bottom) * inv_tb
+        m14: znear * inv_nf
+        m15: 1.0
+    }
+}
+
 pub fn Mat4.perspective(fovy_rad: f32, aspect: f32, znear: f32, zfar: f32) -> Mat4 {
     let half = fovy_rad * 0.5
     let (s, c) = std.f32.sin_cos(half)
@@ -234,6 +249,17 @@ pub fn Mat4.transform_dir(m: Mat4, d: Vec3) -> Vec3 {
 
 pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+pub fn fract_f32(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@inline
+pub fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp_f32((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
 }
 
 pub fn aces_tonemap(x: f32) -> f32 {

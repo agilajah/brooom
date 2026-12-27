@@ -8,8 +8,22 @@ priv fn zero_alloc_tile_kernel(
     mut color_tile: [u32],
     mut depth_tile: [f32],
     mut vm: SpirvVm,
+    tex_size: u32,
+    metal_alb: [u32],
+    metal_nrm: [u32],
+    gold_alb: [u32],
+    gold_nrm: [u32],
+    floor_alb: [u32],
+    floor_nrm: [u32],
+    shadow_depth: [f32],
+    shadow_size: u32,
+    light_vp: Mat4,
 ) {
-    rasterize_tile_simd(tris, bin, 0u32, 0u32, params, 0u32, mut color_tile, mut depth_tile, .None, mut vm)
+    rasterize_tile_simd(
+        tris, bin, 0u32, 0u32, params, 0u32, mut color_tile, mut depth_tile, .None, mut vm,
+        tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
+        shadow_depth, shadow_size, light_vp,
+    )
 }
 
 test "memory budget enforces OOM cap cleanly" {
@@ -95,11 +109,20 @@ test "simd tile rasterizer allocates zero bytes on heap" {
         color.push(0xFF000000u32)
         depth.push(1.0)
     }
+    let tex = TexBank.new()
+    let sm = ShadowMap.new(64u32)
     let params = FrameParams { width: 32u32, height: 32u32, shade_mode: SHADE_STUDIO_SIMD, eye: Vec3.new(0.0, 0.0, 2.0) }
     let vm = SpirvVm.new(0u32, 0u32)
 
     // Strictly fails if rasterize_tile_simd performs even a single heap allocation!
-    zero_alloc_tile_kernel(tris.view_of(), bin.view_of(), params, mut color, mut depth, mut vm)
+    zero_alloc_tile_kernel(
+        tris.view_of(), bin.view_of(), params, mut color, mut depth, mut vm,
+        tex.size,
+        tex.metal_albedo.view_of(), tex.metal_norm.view_of(),
+        tex.gold_albedo.view_of(), tex.gold_norm.view_of(),
+        tex.floor_albedo.view_of(), tex.floor_norm.view_of(),
+        sm.depth.view_of(), sm.size, sm.light_vp,
+    )
 
     // Center pixel must be covered and closer than clear depth 1.0
     assert depth[16u64 * 32u64 + 16u64] < 1.0
@@ -163,6 +186,82 @@ test "hdr bloom spreads bright core glow to neighboring pixels" {
     // Neighboring pixel (22, 16) must pick up warm optical bloom halo above base 8
     let halo = fb[16u64 * w.to_u64() + 22u64]
     assert unpack_r(halo) > 8u8
+}
+
+test "near-plane clipping splits straddling triangles cleanly" {
+    let proj = Mat4.perspective(1.0, 1.0, 0.2, 50.0)
+    let view = Mat4.look_at(Vec3.new(0.0, 0.0, 2.0), Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    let vp = Mat4.mul(proj, view)
+    let idx: Vec<u32> = [0u32, 1u32, 2u32]
+    let out: Vec<TriSetup> = []
+
+    // 2 vertices in front (z=0 -> w=2.0), 1 behind camera (z=2.1 -> w=-0.1) => must emit 2 clipped tris
+    let v_two_in: Vec<Vertex> = [
+        Vertex { pos: Vec3.new(-1.0, -0.5, 0.0), normal: Vec3.new(0.0, 0.0, 1.0) }
+        Vertex { pos: Vec3.new(1.0, -0.5, 0.0), normal: Vec3.new(0.0, 0.0, 1.0) }
+        Vertex { pos: Vec3.new(0.0, 1.0, 2.1), normal: Vec3.new(0.0, 0.0, 1.0) }
+    ]
+    setup_triangles(v_two_in.view_of(), idx.view_of(), vp, Mat4.identity(), 128u32, 128u32, mut out)
+    assert out.len() == 2u64
+
+    // 1 vertex in front (z=0 -> w=2.0), 2 behind camera (z=2.1 -> w=-0.1) => must emit 1 clipped tri
+    let v_one_in: Vec<Vertex> = [
+        Vertex { pos: Vec3.new(0.0, 0.8, 0.0), normal: Vec3.new(0.0, 0.0, 1.0) }
+        Vertex { pos: Vec3.new(-1.0, -0.8, 2.1), normal: Vec3.new(0.0, 0.0, 1.0) }
+        Vertex { pos: Vec3.new(1.0, -0.8, 2.1), normal: Vec3.new(0.0, 0.0, 1.0) }
+    ]
+    setup_triangles(v_one_in.view_of(), idx.view_of(), vp, Mat4.identity(), 128u32, 128u32, mut out)
+    assert out.len() == 1u64
+}
+
+test "procedural TexBank generates valid mipmaps and perturbed normals" {
+    let tex = TexBank.new()
+    assert tex.metal_albedo.len() == (TEX_SIZE * TEX_SIZE).to_u64()
+    assert tex.metal_mip1.len() == (64u32 * 64u32).to_u64()
+    assert tex.metal_mip2.len() == (32u32 * 32u32).to_u64()
+    let c = sample_tex_bilinear(tex.metal_albedo.view_of(), tex.size, 0.27, 0.63)
+    assert c.x > 0.2 && c.y > 0.2 && c.z > 0.2
+    let n_ts = sample_normal_ts(tex.gold_norm.view_of(), tex.size, 0.31, 0.44)
+    assert Vec3.len(n_ts) > 0.98
+    let pn = perturb_normal_world(Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.5, 0.0, 0.866), 1.0)
+    assert std.f32.abs(pn.x) > 0.2 || std.f32.abs(pn.z) > 0.2
+}
+
+test "shadow map casts soft occlusion behind blocker" {
+    let sm = ShadowMap.new(128u32)
+    let light_dir = Vec3.normalize(Vec3.new(0.0, 1.0, 0.0))
+    // Flat horizontal blocker plate at y = 0.0 above y = -2.0 floor
+    let verts: Vec<Vertex> = [
+        Vertex { pos: Vec3.new(-1.5, 0.0, -1.5), normal: Vec3.new(0.0, 1.0, 0.0), material: 0u32 }
+        Vertex { pos: Vec3.new(1.5, 0.0, -1.5), normal: Vec3.new(0.0, 1.0, 0.0), material: 0u32 }
+        Vertex { pos: Vec3.new(1.5, 0.0, 1.5), normal: Vec3.new(0.0, 1.0, 0.0), material: 0u32 }
+        Vertex { pos: Vec3.new(-1.5, 0.0, 1.5), normal: Vec3.new(0.0, 1.0, 0.0), material: 0u32 }
+    ]
+    let indices: Vec<u32> = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    render_shadow_map(verts.view_of(), indices.view_of(), Mat4.identity(), light_dir, mut sm)
+
+    let vis_shadow = sample_shadow_pcf(sm.depth.view_of(), sm.size, sm.light_vp, Vec3.new(0.0, -2.0, 0.0), Vec3.new(0.0, 1.0, 0.0), light_dir)
+    let vis_lit = sample_shadow_pcf(sm.depth.view_of(), sm.size, sm.light_vp, Vec3.new(3.2, -2.0, 3.2), Vec3.new(0.0, 1.0, 0.0), light_dir)
+    assert vis_shadow < 0.35
+    assert vis_lit > 0.95
+}
+
+test "fxaa smooths high-contrast diagonal step while leaving flat pixels untouched" {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let fb: Vec<u32> = []
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x >= y { fb.push(pack_rgba8(240u8, 240u8, 240u8, 255u8)) }
+            else { fb.push(pack_rgba8(10u8, 10u8, 10u8, 255u8)) }
+        }
+    }
+    let bloom = BloomBuffers.new(w, h)
+    apply_fxaa_single(mut fb, w, h, mut bloom)
+    let diag_px = unpack_r(fb[8u64 * w.to_u64() + 7u64])
+    let flat_px = unpack_r(fb[12u64 * w.to_u64() + 2u64])
+    assert diag_px > 10u8 && diag_px < 240u8
+    assert flat_px == 10u8
 }
 
 // Statistical benchmark harnesses for `blood bench`

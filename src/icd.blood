@@ -189,6 +189,7 @@ pub fn c_vkQueueSubmit(time_s: f32) -> i32 needs { BrooomShim } {
         mut fb,
     )
     apply_bloom_and_vignette_single(mut fb, width, height, mut bloom, 0.58)
+    apply_fxaa_single(mut fb, width, height, mut bloom)
 
     let mode_label = match shade_mode {
         SHADE_HEATMAP_SPLIT => "SUPER-TILE HEATMAP"
@@ -336,6 +337,7 @@ pub fn c_brooom_real_vk_submit_draw(
         mut out_rgba,
     )
     apply_bloom_and_vignette_single(mut out_rgba, width, height, mut bloom, 0.60)
+    apply_fxaa_single(mut out_rgba, width, height, mut bloom)
 
     let mode_label = match shade_mode {
         SHADE_HEATMAP_SPLIT => "SUPER-TILE HEATMAP"

@@ -69,11 +69,12 @@ priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails {
         apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.62)
     }
 
-    // 1. Hero Reactor Core Studio PBR + HDRI Reflections + Planar Reflection + Bloom
+    // 1. Hero Reactor Core Studio GGX PBR + Normal Maps + 1024x1024 Soft Shadows + HDR Bloom + FXAA
     let s1 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_studio, .None, mut fb, workers)
     let c1 = SuperTileScheduler.count_worker_tiles(sched)
     apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.62)
-    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s1, "REACTOR PBR + BLOOM", "HDRI CHROME * PLANAR REFL * 0 ALLOC HOT LOOP", c1, SHADE_STUDIO_SIMD)
+    apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s1, "GGX PBR + SHADOWS", "NORMAL MAPS * 1024 PCF SHADOW * FXAA * BLOOM", c1, SHADE_STUDIO_SIMD)
     std.sys.Fs.write("target/hero_studio.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
     std.sys.Stdio.eprintln("wrote target/hero_studio.png (${fmt_ms(s1.render_ns)} ms, ${s1.tri_visible}/${s1.tri_input} tris, ${s1.active_tiles}/${s1.total_tiles} tiles)")
 
@@ -82,7 +83,8 @@ priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails {
     let s2 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_passes, .None, mut fb, workers)
     let c2 = SuperTileScheduler.count_worker_tiles(sched)
     apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.28)
-    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s2, "4-PASS DIAGNOSTIC", "PBR + WIREFRAME + NORMALS + Z-DEPTH", c2, SHADE_PASSES_SPLIT)
+    apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s2, "4-PASS DIAGNOSTIC", "GGX PBR + WIREFRAME + NORMALS + Z-DEPTH", c2, SHADE_PASSES_SPLIT)
     std.sys.Fs.write("target/hero_passes.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
     std.sys.Stdio.eprintln("wrote target/hero_passes.png (${fmt_ms(s2.render_ns)} ms)")
 
@@ -91,6 +93,7 @@ priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails {
     let s3 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_heat, .None, mut fb, workers)
     let c3 = SuperTileScheduler.count_worker_tiles(sched)
     apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.56)
+    apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
     draw_hud_with_cores(mut fb, HERO_W, HERO_H, s3, "SUPER-TILE HEATMAP", "32X32 SUPER-TILES * 8 LOCK-FREE WORKERS", c3, SHADE_HEATMAP_SPLIT)
     std.sys.Fs.write("target/hero_heatmap.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
     std.sys.Stdio.eprintln("wrote target/hero_heatmap.png (${fmt_ms(s3.render_ns)} ms)")
@@ -105,6 +108,7 @@ priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails {
     let s4 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_spirv, .Some(spirv_mod), mut fb, workers)
     let c4 = SuperTileScheduler.count_worker_tiles(sched)
     apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.60)
+    apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
     draw_hud_with_cores(mut fb, HERO_W, HERO_H, s4, "GLSL -> SPIR-V VM", spv_sub, c4, SHADE_SPIRV_VM)
     std.sys.Fs.write("target/hero_spirv.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
     std.sys.Stdio.eprintln("wrote target/hero_spirv.png (${fmt_ms(s4.render_ns)} ms)")
@@ -243,6 +247,12 @@ priv fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } {
     }
     let avg_bloom = (std.perf.now_ns() - tb_start) / iters.to_u64()
 
+    let tf_start = std.perf.now_ns()
+    for _i in 0u32..iters {
+        apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
+    }
+    let avg_fxaa = (std.perf.now_ns() - tf_start) / iters.to_u64()
+
     let fps_1 = 1.0e9 / avg_1.to_f64()
     let fps_mt = 1.0e9 / avg_mt.to_f64()
     let speedup = avg_1.to_f64() / avg_mt.to_f64()
@@ -250,6 +260,7 @@ priv fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } {
     std.sys.Stdio.eprintln("1-thread  : ${fmt_ms(avg_1)} ms/frame | ${fps_1} FPS")
     std.sys.Stdio.eprintln("8-workers : ${fmt_ms(avg_mt)} ms/frame | ${fps_mt} FPS | speedup ${speedup}x | hot-loop allocs = ${last_mt.hot_allocs}")
     std.sys.Stdio.eprintln("HDR Bloom : ${fmt_ms(avg_bloom)} ms/frame (320x180 2-pass separable Gaussian)")
+    std.sys.Stdio.eprintln("FXAA      : ${fmt_ms(avg_fxaa)} ms/frame (parallel 5-tap edge AA)")
 }
 
 @derive(Copy)

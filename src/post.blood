@@ -11,6 +11,7 @@ pub struct BloomBuffers {
     pub b_r: Vec<f32> = []
     pub b_g: Vec<f32> = []
     pub b_b: Vec<f32> = []
+    pub fxaa_scratch: Vec<u32> = []
 }
 
 pub fn BloomBuffers.new(full_w: u32, full_h: u32) -> BloomBuffers {
@@ -27,7 +28,10 @@ pub fn BloomBuffers.new(full_w: u32, full_h: u32) -> BloomBuffers {
         a_r.push(0.0); a_g.push(0.0); a_b.push(0.0)
         b_r.push(0.0); b_g.push(0.0); b_b.push(0.0)
     }
-    BloomBuffers { bw, bh, a_r, a_g, a_b, b_r, b_g, b_b }
+    let fn_px = full_w.to_u64() * full_h.to_u64()
+    let fxaa_scratch = Vec.with_capacity<u32>(fn_px)
+    for _i in 0u64..fn_px { fxaa_scratch.push(0xFF00_0000u32) }
+    BloomBuffers { bw, bh, a_r, a_g, a_b, b_r, b_g, b_b, fxaa_scratch }
 }
 
 priv fn blur_horizontal(
@@ -290,4 +294,119 @@ pub fn apply_bloom_and_vignette_single(
         bloom.a_r.view_of(), bloom.a_g.view_of(), bloom.a_b.view_of(),
         bloom.bw, bloom.bh, strength,
     )
+}
+
+@inline
+priv fn px_luma(px: u32) -> f32 {
+    let r = (px & 0xFFu32).to_f32()
+    let g = ((px >> 8u32) & 0xFFu32).to_f32()
+    let b = ((px >> 16u32) & 0xFFu32).to_f32()
+    (0.299 * r + 0.587 * g + 0.114 * b) * (1.0 / 255.0)
+}
+
+@inline
+priv fn lerp_px_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let it = 1.0 - t
+    let r = ((a & 0xFFu32).to_f32() * it + (b & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    let g = (((a >> 8u32) & 0xFFu32).to_f32() * it + ((b >> 8u32) & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    let bl = (((a >> 16u32) & 0xFFu32).to_f32() * it + ((b >> 16u32) & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    r | (g << 8u32) | (bl << 16u32) | 0xFF00_0000u32
+}
+
+priv fn fxaa_rows(
+    src: [u32],
+    mut dst_slice: [u32],
+    y_start: u32,
+    width: u32,
+    height: u32,
+) {
+    let w_u64 = width.to_u64()
+    let n_rows = (dst_slice.len() / w_u64).to_u32()
+    for ly in 0u32..n_rows {
+        let y = y_start + ly
+        let row_dst = ly.to_u64() * w_u64
+        let row_src = y.to_u64() * w_u64
+        if y == 0u32 || y + 1u32 >= height {
+            for x in 0u32..width {
+                dst_slice[row_dst + x.to_u64()] = src[row_src + x.to_u64()]
+            }
+            continue
+        }
+        let row_n = (y - 1u32).to_u64() * w_u64
+        let row_s = (y + 1u32).to_u64() * w_u64
+        dst_slice[row_dst] = src[row_src]
+        for x in 1u32..(width - 1u32) {
+            let xu = x.to_u64()
+            let pm = src[row_src + xu]
+            let pn = src[row_n + xu]
+            let ps = src[row_s + xu]
+            let pw = src[row_src + xu - 1u64]
+            let pe = src[row_src + xu + 1u64]
+
+            let lm = px_luma(pm)
+            let ln = px_luma(pn)
+            let ls = px_luma(ps)
+            let lw = px_luma(pw)
+            let le = px_luma(pe)
+
+            let l_min = std.f32.min(lm, std.f32.min(std.f32.min(ln, ls), std.f32.min(lw, le)))
+            let l_max = std.f32.max(lm, std.f32.max(std.f32.max(ln, ls), std.f32.max(lw, le)))
+            let contrast = l_max - l_min
+            if contrast < std.f32.max(0.055, l_max * 0.125) {
+                dst_slice[row_dst + xu] = pm
+                continue
+            }
+
+            // Directional blend along perpendicular edge axis (5-tap FXAA-lite)
+            let grad_h = std.f32.abs(lw + le - 2.0 * lm)
+            let grad_v = std.f32.abs(ln + ls - 2.0 * lm)
+            let avg_edge = if grad_h >= grad_v {
+                lerp_px_rgb(pn, ps, 0.5)
+            } else {
+                lerp_px_rgb(pw, pe, 0.5)
+            }
+            let blend_amt = clamp_f32((contrast - 0.055) * 1.45, 0.0, 0.65)
+            dst_slice[row_dst + xu] = lerp_px_rgb(pm, avg_edge, blend_amt)
+        }
+        if width > 1u32 {
+            let last = (width - 1u32).to_u64()
+            dst_slice[row_dst + last] = src[row_src + last]
+        }
+    }
+}
+
+pub fn apply_fxaa_parallel(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    mut bloom: BloomBuffers,
+) needs { std.tasks.Tasks } {
+    if width < 3u32 || height < 3u32 { return }
+    let total = width.to_u64() * height.to_u64()
+    if bloom.fxaa_scratch.len() < total { return }
+    for i in 0u64..total {
+        bloom.fxaa_scratch[i] = fb[i]
+    }
+    let src_view: [u32] = bloom.fxaa_scratch.view_of()
+    let band_rows: u32 = if height >= 32u32 { 32u32 } else { height }
+    let chunk_px = band_rows.to_u64() * width.to_u64()
+    std.tasks.par_for_chunks_mut(mut fb, chunk_px) { chunk_idx, mut slice =>
+        let y_start = chunk_idx.to_u32() * band_rows
+        fxaa_rows(src_view, mut slice, y_start, width, height)
+    }
+}
+
+pub fn apply_fxaa_single(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    mut bloom: BloomBuffers,
+) {
+    if width < 3u32 || height < 3u32 { return }
+    let total = width.to_u64() * height.to_u64()
+    if bloom.fxaa_scratch.len() < total { return }
+    for i in 0u64..total {
+        bloom.fxaa_scratch[i] = fb[i]
+    }
+    fxaa_rows(bloom.fxaa_scratch.view_of(), mut fb, 0u32, width, height)
 }
