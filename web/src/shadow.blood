@@ -1,0 +1,176 @@
+namespace brooom
+
+// Directional orthographic shadow map + 3x3 PCF soft shadows (OS-free, 0 hot-loop heap allocs).
+
+pub const DEFAULT_SHADOW_SIZE: u32 = 1024u32
+
+pub struct ShadowMap {
+    pub size: u32 = DEFAULT_SHADOW_SIZE
+    pub depth: Vec<f32> = []
+    pub light_vp: Mat4 = Mat4 {}
+}
+
+pub fn ShadowMap.new(size: u32) -> ShadowMap {
+    let n = (size * size).to_u64()
+    let depth = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n {
+        depth.push(1.0)
+    }
+    ShadowMap { size, depth, light_vp: Mat4.identity() }
+}
+
+pub fn build_light_vp(light_dir: Vec3) -> Mat4 {
+    let l = Vec3.normalize(light_dir)
+    let target = Vec3.new(0.0, -0.45, 0.0)
+    let eye = Vec3.add(target, Vec3.scale(l, 9.5))
+    let up = if std.f32.abs(l.y) > 0.94 { Vec3.new(0.0, 0.0, 1.0) } else { Vec3.new(0.0, 1.0, 0.0) }
+    let view = Mat4.look_at(eye, target, up)
+    let proj = Mat4.ortho(-4.8, 4.8, -4.8, 4.8, 0.5, 20.0)
+    Mat4.mul(proj, view)
+}
+
+// Fast depth-only rasterization of opaque casters (skips floor & planar reflections).
+pub fn render_shadow_map(
+    verts: [Vertex],
+    indices: [u32],
+    model: Mat4,
+    light_dir: Vec3,
+    mut sm: ShadowMap,
+) {
+    let size = sm.size
+    let n = (size * size).to_u64()
+    for i in 0u64..n {
+        sm.depth[i] = 1.0
+    }
+    if size == 0u32 { return }
+
+    let light_vp = build_light_vp(light_dir)
+    sm.light_vp = light_vp
+    let mvp = Mat4.mul(light_vp, model)
+    let fs = size.to_f32()
+    let half = fs * 0.5
+    let max_sf = (size - 1u32).to_f32()
+    let su = size.to_u64()
+    let tri_count = indices.len() / 3u64
+
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let v0 = verts[indices[base].to_u64()]
+        let base_mat = v0.material & 15u32
+        // Skip obsidian floor and mirrored planar reflections as shadow casters
+        if base_mat == 2u32 || (v0.material & 16u32) != 0u32 {
+            continue
+        }
+        let v1 = verts[indices[base + 1u64].to_u64()]
+        let v2 = verts[indices[base + 2u64].to_u64()]
+
+        let p0 = Mat4.transform_vec4(mvp, Vec4.new(v0.pos.x, v0.pos.y, v0.pos.z, 1.0))
+        let p1 = Mat4.transform_vec4(mvp, Vec4.new(v1.pos.x, v1.pos.y, v1.pos.z, 1.0))
+        let p2 = Mat4.transform_vec4(mvp, Vec4.new(v2.pos.x, v2.pos.y, v2.pos.z, 1.0))
+
+        let sx0 = (p0.x + 1.0) * half
+        let sy0 = (1.0 - p0.y) * half
+        let sx1 = (p1.x + 1.0) * half
+        let sy1 = (1.0 - p1.y) * half
+        let sx2 = (p2.x + 1.0) * half
+        let sy2 = (1.0 - p2.y) * half
+
+        let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+        // Shadow pass rasterizes both windings (thin bevels / open seams stay solid!)
+        if std.f32.abs(area) < 0.01 { continue }
+        let inv_a = 1.0 / area
+        let sign = if area > 0.0 { 1.0 } else { -1.0 }
+
+        let fminx = clamp_f32(std.f32.min(sx0, std.f32.min(sx1, sx2)), 0.0, max_sf)
+        let fmaxx = clamp_f32(std.f32.max(sx0, std.f32.max(sx1, sx2)), 0.0, max_sf)
+        let fminy = clamp_f32(std.f32.min(sy0, std.f32.min(sy1, sy2)), 0.0, max_sf)
+        let fmaxy = clamp_f32(std.f32.max(sy0, std.f32.max(sy1, sy2)), 0.0, max_sf)
+
+        let min_x = std.f32.floor(fminx).to_u32()
+        let max_x = std.f32.ceil(fmaxx).to_u32() + 1u32
+        let min_y = std.f32.floor(fminy).to_u32()
+        let max_y = std.f32.ceil(fmaxy).to_u32() + 1u32
+        let ex = if max_x > size { size } else { max_x }
+        let ey = if max_y > size { size } else { max_y }
+
+        let e0_dx = (sy1 - sy2) * sign
+        let e0_dy = (sx2 - sx1) * sign
+        let e0_c = (sx1 * sy2 - sx2 * sy1) * sign
+        let e1_dx = (sy2 - sy0) * sign
+        let e1_dy = (sx0 - sx2) * sign
+        let e1_c = (sx2 * sy0 - sx0 * sy2) * sign
+        let e2_dx = (sy0 - sy1) * sign
+        let e2_dy = (sx1 - sx0) * sign
+        let e2_c = (sx0 * sy1 - sx1 * sy0) * sign
+        let ia = inv_a * sign
+
+        for py in min_y..ey {
+            let fy = py.to_f32() + 0.5
+            let row = py.to_u64() * su
+            let fx0 = min_x.to_f32() + 0.5
+            let e0 = e0_dx * fx0 + e0_dy * fy + e0_c
+            let e1 = e1_dx * fx0 + e1_dy * fy + e1_c
+            let e2 = e2_dx * fx0 + e2_dy * fy + e2_c
+            for px in min_x..ex {
+                if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                    let w0 = e0 * ia
+                    let w1 = e1 * ia
+                    let w2 = e2 * ia
+                    let z = w0 * p0.z + w1 * p1.z + w2 * p2.z
+                    if z >= 0.0 && z <= 1.0 {
+                        let idx = row + px.to_u64()
+                        if z < sm.depth[idx] {
+                            sm.depth[idx] = z
+                        }
+                    }
+                }
+                e0 = e0 + e0_dx
+                e1 = e1 + e1_dx
+                e2 = e2 + e2_dx
+            }
+        }
+    }
+}
+
+// Zero-alloc 3x3 PCF soft shadow visibility in [0.18, 1.0].
+@inline
+pub fn sample_shadow_pcf(
+    depth: [f32],
+    size: u32,
+    light_vp: Mat4,
+    wp: Vec3,
+    n: Vec3,
+    light_dir: Vec3,
+) -> f32 {
+    if size == 0u32 || depth.len() == 0u64 {
+        return 1.0
+    }
+    let lp = Mat4.transform_vec4(light_vp, Vec4.new(wp.x, wp.y, wp.z, 1.0))
+    let u = lp.x * 0.5 + 0.5
+    let v = 0.5 - lp.y * 0.5
+    if u <= 0.002 || u >= 0.998 || v <= 0.002 || v >= 0.998 || lp.z <= 0.0 || lp.z >= 1.0 {
+        return 1.0
+    }
+    let ndl = clamp_f32(Vec3.dot(n, light_dir), 0.0, 1.0)
+    let bias = 0.004 + 0.012 * (1.0 - ndl)
+    let z_ref = lp.z - bias
+
+    let fs = size.to_f32()
+    let cx = std.f32.floor(u * fs).to_i32()
+    let cy = std.f32.floor(v * fs).to_i32()
+    let sm1 = (size - 1u32).to_i32()
+    let su = size.to_u64()
+
+    let lit: f32 = 0.0
+    for oy in -1i32..=1i32 {
+        let yy = if cy + oy < 0i32 { 0i32 } else if cy + oy > sm1 { sm1 } else { cy + oy }
+        let row = yy.to_u64() * su
+        for ox in -1i32..=1i32 {
+            let xx = if cx + ox < 0i32 { 0i32 } else if cx + ox > sm1 { sm1 } else { cx + ox }
+            if z_ref <= depth[row + xx.to_u64()] {
+                lit = lit + 1.0
+            }
+        }
+    }
+    0.18 + (lit / 9.0) * 0.82
+}

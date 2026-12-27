@@ -5,19 +5,19 @@ pub struct Mesh {
     pub indices: Vec<u32> = []
 }
 
-// Minimal zero-OS-dependency HDR Bloom & vignette for WebAssembly SIMD128.
-pub struct BloomBuffers {
-    pub bw: u32 = 160u32
-    pub bh: u32 = 90u32
-    pub a_r: Vec<f32> = []
-    pub a_g: Vec<f32> = []
-    pub a_b: Vec<f32> = []
-    pub b_r: Vec<f32> = []
-    pub b_g: Vec<f32> = []
-    pub b_b: Vec<f32> = []
+// Zero-OS-dependency HDR Bloom + 5-tap FXAA + vignette for WebAssembly SIMD128.
+priv struct WasmBloom {
+    bw: u32 = 160u32
+    bh: u32 = 90u32
+    a_r: Vec<f32> = []
+    a_g: Vec<f32> = []
+    a_b: Vec<f32> = []
+    b_r: Vec<f32> = []
+    b_g: Vec<f32> = []
+    b_b: Vec<f32> = []
 }
 
-pub fn BloomBuffers.new(full_w: u32, full_h: u32) -> BloomBuffers {
+priv fn WasmBloom.new(full_w: u32, full_h: u32) -> WasmBloom {
     let bw = (full_w + 3u32) / 4u32
     let bh = (full_h + 3u32) / 4u32
     let n = bw.to_u64() * bh.to_u64()
@@ -27,7 +27,7 @@ pub fn BloomBuffers.new(full_w: u32, full_h: u32) -> BloomBuffers {
         a_r.push(0.0); a_g.push(0.0); a_b.push(0.0)
         b_r.push(0.0); b_g.push(0.0); b_b.push(0.0)
     }
-    BloomBuffers { bw, bh, a_r, a_g, a_b, b_r, b_g, b_b }
+    WasmBloom { bw, bh, a_r, a_g, a_b, b_r, b_g, b_b }
 }
 
 priv fn blur_h(sr: [f32], sg: [f32], sb: [f32], mut dr: [f32], mut dg: [f32], mut db: [f32], bw: u32, bh: u32) {
@@ -73,8 +73,8 @@ priv fn blur_v(sr: [f32], sg: [f32], sb: [f32], mut dr: [f32], mut dg: [f32], mu
     }
 }
 
-pub fn apply_bloom_wasm(mut fb: [u32], width: u32, height: u32, strength: f32) {
-    let bloom = BloomBuffers.new(width, height)
+priv fn apply_bloom_wasm(mut fb: [u32], width: u32, height: u32, strength: f32) {
+    let bloom = WasmBloom.new(width, height)
     let bw = bloom.bw; let bh = bloom.bh
     let w_u64 = width.to_u64(); let bw_u64 = bw.to_u64()
     let inv255: f32 = 1.0 / 255.0
@@ -151,10 +151,217 @@ pub fn apply_bloom_wasm(mut fb: [u32], width: u32, height: u32, strength: f32) {
     }
 }
 
-priv struct WasmTile {
-    color: Vec<u32> = []
-    depth: Vec<f32> = []
-    bin: Vec<u32> = []
+@inline
+priv fn wasm_luma(px: u32) -> f32 {
+    (0.299 * (px & 0xFFu32).to_f32() + 0.587 * ((px >> 8u32) & 0xFFu32).to_f32() + 0.114 * ((px >> 16u32) & 0xFFu32).to_f32()) * (1.0 / 255.0)
+}
+
+@inline
+priv fn wasm_lerp_px(a: u32, b: u32, t: f32) -> u32 {
+    let it = 1.0 - t
+    let r = ((a & 0xFFu32).to_f32() * it + (b & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    let g = (((a >> 8u32) & 0xFFu32).to_f32() * it + ((b >> 8u32) & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    let bl = (((a >> 16u32) & 0xFFu32).to_f32() * it + ((b >> 16u32) & 0xFFu32).to_f32() * t + 0.5).to_u32()
+    r | (g << 8u32) | (bl << 16u32) | 0xFF00_0000u32
+}
+
+priv fn apply_fxaa_wasm(mut fb: [u32], width: u32, height: u32) {
+    if width < 3u32 || height < 3u32 { return }
+    let total = width.to_u64() * height.to_u64()
+    let src = Vec.with_capacity<u32>(total)
+    for i in 0u64..total { src.push(fb[i]) }
+    let w_u64 = width.to_u64()
+    for y in 1u32..(height - 1u32) {
+        let r0 = y.to_u64() * w_u64
+        let rn = (y - 1u32).to_u64() * w_u64
+        let rs = (y + 1u32).to_u64() * w_u64
+        for x in 1u32..(width - 1u32) {
+            let xu = x.to_u64()
+            let pm = src[r0 + xu]
+            let pn = src[rn + xu]; let ps = src[rs + xu]
+            let pw = src[r0 + xu - 1u64]; let pe = src[r0 + xu + 1u64]
+            let lm = wasm_luma(pm); let ln = wasm_luma(pn); let ls = wasm_luma(ps)
+            let lw = wasm_luma(pw); let le = wasm_luma(pe)
+            let lmin = std.f32.min(lm, std.f32.min(std.f32.min(ln, ls), std.f32.min(lw, le)))
+            let lmax = std.f32.max(lm, std.f32.max(std.f32.max(ln, ls), std.f32.max(lw, le)))
+            let contrast = lmax - lmin
+            if contrast < std.f32.max(0.055, lmax * 0.125) { continue }
+            let gh = std.f32.abs(lw + le - 2.0 * lm)
+            let gv = std.f32.abs(ln + ls - 2.0 * lm)
+            let avg = if gh >= gv { wasm_lerp_px(pn, ps, 0.5) } else { wasm_lerp_px(pw, pe, 0.5) }
+            fb[r0 + xu] = wasm_lerp_px(pm, avg, clamp_f32((contrast - 0.055) * 1.45, 0.0, 0.65))
+        }
+    }
+}
+
+// Multi-worker safe band renderer: renders ONLY tile rows [ty_start, ty_end) into `out_band`,
+// reusing a SINGLE 32x32 color+depth tile scratch pair (zero per-frame WasmTile array alloc!).
+@export("brooom_wasm_render_band")
+pub fn brooom_wasm_render_band(
+    width: u32,
+    height: u32,
+    ty_start: u32,
+    ty_end: u32,
+    time_s: f32,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    mode: u32,
+    split_x: f32,
+    scene_id: u32,
+    flags: u32,
+    mut out_band: [u32],
+) -> u32 {
+    if width == 0u32 || height == 0u32 { return 0u32 }
+    let tiles_x = (width + TILE_SIZE - 1u32) / TILE_SIZE
+    let tiles_y = (height + TILE_SIZE - 1u32) / TILE_SIZE
+    let s_ty = if ty_start > tiles_y { tiles_y } else { ty_start }
+    let e_ty = if ty_end > tiles_y { tiles_y } else { ty_end }
+    if e_ty <= s_ty { return 0u32 }
+
+    let band_y0 = s_ty * TILE_SIZE
+    let band_y1_raw = e_ty * TILE_SIZE
+    let band_y1 = if band_y1_raw > height { height } else { band_y1_raw }
+    let band_h = band_y1 - band_y0
+    if out_band.len() < width.to_u64() * band_h.to_u64() { return 0u32 }
+
+    let verts = Vec.with_capacity<Vertex>(if scene_id == 1u32 { 64000u64 } else { 14000u64 })
+    let indices = Vec.with_capacity<u32>(if scene_id == 1u32 { 360000u64 } else { 75000u64 })
+    if scene_id == 1u32 {
+        build_stress_scene_100k(time_s, mut verts, mut indices)
+    } else {
+        build_reactor_frame_mesh(time_s, true, mut verts, mut indices)
+    }
+
+    let aspect = width.to_f32() / height.to_f32()
+    let proj = Mat4.perspective(if scene_id == 1u32 { 0.80 } else { 0.74 }, aspect, 0.2, 100.0)
+    let clamped_pitch = clamp_f32(pitch, -0.15, 1.15)
+    let (sp, cp) = std.f32.sin_cos(clamped_pitch)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let eye = Vec3.new(dist * cp * sy, dist * sp + (if scene_id == 1u32 { 0.55 } else { 0.25 }), dist * cp * cy)
+    let view = Mat4.look_at(eye, Vec3.new(0.0, -0.35, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    let vp = Mat4.mul(proj, view)
+
+    let params = FrameParams {
+        width, height, shade_mode: mode, eye, time_s, heatmap_split_x: split_x, flags
+    }
+
+    let tex = TexBank.new()
+    let shd_size: u32 = if (flags & FLAG_SHADOWS) != 0u32 { 512u32 } else { 0u32 }
+    let sm = ShadowMap.new(shd_size)
+    if shd_size > 0u32 {
+        render_shadow_map(verts.view_of(), indices.view_of(), Mat4.identity(), params.key_light, mut sm)
+    }
+
+    let tris = Vec.with_capacity<TriSetup>(if scene_id == 1u32 { 64000u64 } else { 8000u64 })
+    setup_triangles(verts.view_of(), indices.view_of(), vp, Mat4.identity(), width, height, mut tris)
+
+    // Bin ONLY triangles overlapping this band's tile rows [s_ty, e_ty)!
+    let band_rows = (e_ty - s_ty).to_u64()
+    let tx_u64 = tiles_x.to_u64()
+    let band_tiles = band_rows * tx_u64
+    let bins = Vec.with_capacity<Vec<u32>>(band_tiles)
+    for _i in 0u64..band_tiles { bins.push([]) }
+
+    let max_tx = tiles_x - 1u32
+    let max_ty_local = e_ty - s_ty - 1u32
+    for ti in 0..tris.len() {
+        let tr = tris[ti]
+        let tmin_y = tr.min_y / TILE_SIZE
+        let tmax_y = (tr.max_y - 1u32) / TILE_SIZE
+        if tmax_y < s_ty || tmin_y >= e_ty { continue }
+        let ly0 = if tmin_y < s_ty { 0u32 } else { tmin_y - s_ty }
+        let ly1r = tmax_y - s_ty
+        let ly1 = if ly1r > max_ty_local { max_ty_local } else { ly1r }
+        let tmin_x = tr.min_x / TILE_SIZE
+        let tmax_xr = (tr.max_x - 1u32) / TILE_SIZE
+        let tmax_x = if tmax_xr > max_tx { max_tx } else { tmax_xr }
+        let id = ti.to_u32()
+        for lty in ly0..=ly1 {
+            let row = lty.to_u64() * tx_u64
+            for tx in tmin_x..=tmax_x {
+                bins[row + tx.to_u64()].push(id)
+            }
+        }
+    }
+
+    let spirv_opt: Option<SpirvModule> = if mode == SHADE_SPIRV_VM {
+        let words = build_demo_phong_spirv()
+        match SpirvModule.decode_and_validate(words.view_of()) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    } else { .None }
+    let vm = match spirv_opt { .Some(m) => SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL), .None => SpirvVm.new(0u32, 0u32) }
+    let vm4 = match spirv_opt { .Some(m) => SpirvVm4.new(m.bound, SPIRV_DEFAULT_FUEL), .None => SpirvVm4.new(0u32, 0u32) }
+
+    // ONE reusable 32x32 color+depth tile scratch pair for the entire band!
+    let c_buf = Vec.with_capacity<u32>(TILE_PIXELS)
+    let d_buf = Vec.with_capacity<f32>(TILE_PIXELS)
+    for _p in 0u64..TILE_PIXELS { c_buf.push(0xFF00_0000u32); d_buf.push(1.0) }
+
+    let w_u64 = width.to_u64()
+    let tris_v: [TriSetup] = tris.view_of()
+    let metal_a: [u32] = tex.metal_albedo.view_of(); let metal_n: [u32] = tex.metal_norm.view_of()
+    let gold_a: [u32] = tex.gold_albedo.view_of(); let gold_n: [u32] = tex.gold_norm.view_of()
+    let floor_a: [u32] = tex.floor_albedo.view_of(); let floor_n: [u32] = tex.floor_norm.view_of()
+    let shd_d: [f32] = sm.depth.view_of()
+
+    for ty in s_ty..e_ty {
+        let oy = ty * TILE_SIZE
+        let copy_h = if oy + TILE_SIZE > height { height - oy } else { TILE_SIZE }
+        let lty = (ty - s_ty).to_u64()
+        for tx in 0u32..tiles_x {
+            let b_idx = lty * tx_u64 + tx.to_u64()
+            let g_tidx = ty.to_u64() * tx_u64 + tx.to_u64()
+            let wid = ((g_tidx / 4u64) % 8u64).to_u32()
+            let bin_v: [u32] = bins[b_idx].view_of()
+            let blen = bin_v.len().to_u32()
+
+            clear_tile_background(mut c_buf, mut d_buf, tx, ty, params, wid, blen)
+            if blen > 0u32 {
+                let _culled = rasterize_tile_simd(
+                    tris_v, bin_v, tx, ty, params, wid, mut c_buf, mut d_buf,
+                    spirv_opt, mut vm, mut vm4,
+                    tex.size, metal_a, metal_n, gold_a, gold_n, floor_a, floor_n,
+                    shd_d, shd_size, sm.light_vp,
+                )
+            }
+
+            let ox = tx * TILE_SIZE
+            let copy_w = if ox + TILE_SIZE > width { width - ox } else { TILE_SIZE }
+            for ly in 0u32..copy_h {
+                let dst_r = ((oy + ly) - band_y0).to_u64() * w_u64 + ox.to_u64()
+                let src_r = (ly * TILE_SIZE).to_u64()
+                for lx in 0u32..copy_w {
+                    out_band[dst_r + lx.to_u64()] = c_buf[src_r + lx.to_u64()]
+                }
+            }
+        }
+    }
+
+    tris.len().to_u32()
+}
+
+@export("brooom_wasm_post_fx")
+pub fn brooom_wasm_post_fx(
+    width: u32,
+    height: u32,
+    bloom_on: u32,
+    fxaa_on: u32,
+    mode: u32,
+    mut fb: [u32],
+) {
+    if width == 0u32 || height == 0u32 || fb.len() < width.to_u64() * height.to_u64() {
+        return
+    }
+    if bloom_on != 0u32 {
+        let bstr: f32 = if mode == SHADE_PASSES_SPLIT { 0.28 } else { 0.56 }
+        apply_bloom_wasm(mut fb, width, height, bstr)
+    }
+    if fxaa_on != 0u32 {
+        apply_fxaa_wasm(mut fb, width, height)
+    }
 }
 
 @export("brooom_wasm_render")
@@ -170,111 +377,9 @@ pub fn brooom_wasm_render(
     bloom_on: u32,
     mut out_rgba: [u32],
 ) -> u32 {
-    let px_count = width.to_u64() * height.to_u64()
-    if width == 0u32 || height == 0u32 || out_rgba.len() < px_count {
-        return 0u32
-    }
-
-    let verts = Vec.with_capacity<Vertex>(14000u64)
-    let indices = Vec.with_capacity<u32>(75000u64)
-    build_reactor_frame_mesh(time_s, true, mut verts, mut indices)
-
-    let aspect = width.to_f32() / height.to_f32()
-    let proj = Mat4.perspective(0.74, aspect, 0.2, 90.0)
-    let clamped_pitch = clamp_f32(pitch, -0.15, 1.15)
-    let (sp, cp) = std.f32.sin_cos(clamped_pitch)
-    let (sy, cy) = std.f32.sin_cos(yaw)
-    let eye = Vec3.new(dist * cp * sy, dist * sp + 0.25, dist * cp * cy)
-    let view = Mat4.look_at(eye, Vec3.new(0.0, -0.35, 0.0), Vec3.new(0.0, 1.0, 0.0))
-    let vp = Mat4.mul(proj, view)
-
-    let tris = Vec.with_capacity<TriSetup>(8000u64)
-    setup_triangles(verts.view_of(), indices.view_of(), vp, Mat4.identity(), width, height, mut tris)
-
-    let tiles_x = (width + TILE_SIZE - 1u32) / TILE_SIZE
     let tiles_y = (height + TILE_SIZE - 1u32) / TILE_SIZE
-    let total_tiles = (tiles_x * tiles_y).to_u64()
-
-    let bins = Vec.with_capacity<WasmTile>(total_tiles)
-    for _i in 0u64..total_tiles {
-        let c = Vec.with_capacity<u32>(TILE_PIXELS)
-        let d = Vec.with_capacity<f32>(TILE_PIXELS)
-        for _p in 0u64..TILE_PIXELS { c.push(0xFF00_0000u32); d.push(1.0) }
-        bins.push(WasmTile { color: c, depth: d, bin: [] })
-    }
-
-    let max_tx = tiles_x - 1u32
-    let max_ty = tiles_y - 1u32
-    let tx_u64 = tiles_x.to_u64()
-    for ti in 0..tris.len() {
-        let tr = tris[ti]
-        let tmin_x = tr.min_x / TILE_SIZE; let tmin_y = tr.min_y / TILE_SIZE
-        let tmax_xr = (tr.max_x - 1u32) / TILE_SIZE; let tmax_yr = (tr.max_y - 1u32) / TILE_SIZE
-        let tmax_x = if tmax_xr > max_tx { max_tx } else { tmax_xr }
-        let tmax_y = if tmax_yr > max_ty { max_ty } else { tmax_yr }
-        let id = ti.to_u32()
-        for ty in tmin_y..=tmax_y {
-            let row = ty.to_u64() * tx_u64
-            for tx in tmin_x..=tmax_x {
-                bins[row + tx.to_u64()].bin.push(id)
-            }
-        }
-    }
-
-    let params = FrameParams {
-        width, height, shade_mode: mode, eye, time_s, heatmap_split_x: split_x
-    }
-    let spirv_opt: Option<SpirvModule> = if mode == SHADE_SPIRV_VM {
-        let words = build_demo_phong_spirv()
-        match SpirvModule.decode_and_validate(words.view_of()) {
-            .Ok(m) => .Some(m)
-            .Err(_) => .None
-        }
-    } else {
-        .None
-    }
-    let vm = match spirv_opt {
-        .Some(m) => SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
-        .None => SpirvVm.new(0u32, 0u32)
-    }
-
-    let w_u64 = width.to_u64()
-    let tris_v: [TriSetup] = tris.view_of()
-    for ty in 0u32..tiles_y {
-        let oy = ty * TILE_SIZE
-        let copy_h = if oy + TILE_SIZE > height { height - oy } else { TILE_SIZE }
-        for tx in 0u32..tiles_x {
-            let tidx = ty.to_u64() * tx_u64 + tx.to_u64()
-            let wid = ((tidx / 4u64) % 8u64).to_u32()
-            let c_buf = std.mem.take(mut bins[tidx].color)
-            let d_buf = std.mem.take(mut bins[tidx].depth)
-            let b_buf = std.mem.take(mut bins[tidx].bin)
-            let blen = b_buf.len().to_u32()
-
-            clear_tile_background(mut c_buf, mut d_buf, tx, ty, params, wid, blen)
-            if blen > 0u32 {
-                rasterize_tile_simd(tris_v, b_buf.view_of(), tx, ty, params, wid, mut c_buf, mut d_buf, spirv_opt, mut vm)
-            }
-
-            let ox = tx * TILE_SIZE
-            let copy_w = if ox + TILE_SIZE > width { width - ox } else { TILE_SIZE }
-            for ly in 0u32..copy_h {
-                let dst_r = (oy + ly).to_u64() * w_u64 + ox.to_u64()
-                let src_r = (ly * TILE_SIZE).to_u64()
-                for lx in 0u32..copy_w {
-                    out_rgba[dst_r + lx.to_u64()] = c_buf[src_r + lx.to_u64()]
-                }
-            }
-            bins[tidx].color = move c_buf
-            bins[tidx].depth = move d_buf
-            bins[tidx].bin = move b_buf
-        }
-    }
-
-    if bloom_on != 0u32 {
-        let bstr: f32 = if mode == SHADE_PASSES_SPLIT { 0.28 } else { 0.56 }
-        apply_bloom_wasm(mut out_rgba, width, height, bstr)
-    }
-
-    tris.len().to_u32()
+    let flags = FLAG_TEXTURES | FLAG_HIZ | FLAG_SHADOWS
+    let tris = brooom_wasm_render_band(width, height, 0u32, tiles_y, time_s, yaw, pitch, dist, mode, split_x, 0u32, flags, mut out_rgba)
+    brooom_wasm_post_fx(width, height, bloom_on, 1u32, mode, mut out_rgba)
+    tris
 }

@@ -361,6 +361,113 @@ pub fn build_reactor_frame_mesh(
     }
 }
 
+// Fluted titanium column for the 100K+ triangle Hyper-Reactor Cathedral stress scene.
+priv fn append_fluted_column(
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+    cx: f32,
+    cz: f32,
+    y0: f32,
+    y1: f32,
+    rad: f32,
+    seg_u: u32,
+    seg_y: u32,
+    color: Vec3,
+    material: u32,
+) {
+    let base_v = verts.len().to_u32()
+    let tau = std.f32.TAU
+    for iy in 0u32..=seg_y {
+        let v = iy.to_f32() / seg_y.to_f32()
+        let y = y0 + (y1 - y0) * v
+        let bulge = 1.0 + 0.14 * std.f32.sin(v * std.f32.PI)
+        for iu in 0u32..=seg_u {
+            let u = iu.to_f32() / seg_u.to_f32()
+            let th = u * tau
+            let (st, ct) = std.f32.sin_cos(th)
+            let flute = 1.0 + 0.08 * std.f32.cos(th * 8.0)
+            let r = rad * bulge * flute
+            verts.push(Vertex {
+                pos: Vec3.new(cx + r * ct, y, cz + r * st)
+                normal: Vec3.new(ct, 0.0, st)
+                uv: Vec2.new(u, v * 2.0)
+                color
+                material
+            })
+        }
+    }
+    let stride = seg_u + 1u32
+    for iy in 0u32..seg_y {
+        for iu in 0u32..seg_u {
+            let a = base_v + iy * stride + iu
+            let b = a + 1u32
+            let c = a + stride + 1u32
+            let d = a + stride
+            push_tri(mut indices, a, c, b)
+            push_tri(mut indices, a, d, c)
+        }
+    }
+}
+
+// Builds a dramatic ~108,000-triangle Hyper-Reactor Cathedral stress scene with dense overlapping rings,
+// braided conduits, fluted titanium colonnade, crystal halo & heavy occlusion depth complexity!
+pub fn build_stress_scene_100k(
+    time_s: f32,
+    mut verts: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) {
+    verts.clear()
+    indices.clear()
+
+    // 1. Ultra-dense molten plasma core (~8,192 tris)
+    append_plasma_core(mut verts, mut indices, 0.68, 64u32, 64u32, time_s)
+
+    // 2. Twin braided trefoil energy conduits (~16,384 tris)
+    let k1 = Mat4.mul(Mat4.rotate_y(-time_s * 0.85), Mat4.rotate_x(time_s * 0.55 + 0.35))
+    append_knot_conduit(mut verts, mut indices, 256u32, 16u32, 0.135, k1)
+    let k2 = Mat4.mul(Mat4.rotate_y(time_s * 0.62 + 1.57), Mat4.rotate_z(0.55 - time_s * 0.35))
+    append_knot_conduit(mut verts, mut indices, 256u32, 16u32, 0.115, k2)
+
+    // 3. Five nested high-resolution chamfered gimbal rings (~32,000 tris)
+    let r1 = Mat4.mul(Mat4.rotate_y(time_s * 0.48 + 0.25), Mat4.rotate_x(0.42 + 0.32 * std.f32.sin(time_s * 0.62)))
+    append_gimbal_ring(mut verts, mut indices, 2.38, 0.15, 0.10, 160u32, 20u32, Vec3.new(0.72, 0.78, 0.90), 0u32, r1)
+    let r2 = Mat4.mul(Mat4.rotate_z(time_s * 0.72 + 0.6), Mat4.rotate_x(-0.68 + 0.28 * std.f32.cos(time_s * 0.74)))
+    append_gimbal_ring(mut verts, mut indices, 2.02, 0.125, 0.088, 160u32, 20u32, Vec3.new(0.98, 0.66, 0.24), 1u32, r2)
+    let r3 = Mat4.mul(Mat4.rotate_y(-time_s * 1.15), Mat4.rotate_z(0.55 + 0.35 * std.f32.sin(time_s * 0.9)))
+    append_gimbal_ring(mut verts, mut indices, 1.66, 0.105, 0.078, 160u32, 20u32, Vec3.new(0.90, 0.94, 1.00), 0u32, r3)
+    let r4 = Mat4.mul(Mat4.rotate_x(time_s * 0.92 + 1.1), Mat4.rotate_y(0.82))
+    append_gimbal_ring(mut verts, mut indices, 1.32, 0.088, 0.068, 160u32, 20u32, Vec3.new(0.95, 0.38, 0.22), 1u32, r4)
+    let r5 = Mat4.mul(Mat4.rotate_y(time_s * 0.32), Mat4.rotate_x(0.06))
+    append_gimbal_ring(mut verts, mut indices, 2.74, 0.12, 0.09, 160u32, 20u32, Vec3.new(0.54, 0.72, 0.96), 0u32, r5)
+
+    // 4. Twenty-four fluted cathedral columns encircling the reactor (~49,152 tris!)
+    let tau = std.f32.TAU
+    let col_count: u32 = 24u32
+    for ci in 0u32..col_count {
+        let ang = (ci.to_f32() / col_count.to_f32()) * tau + 0.12
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let cr = 4.65
+        let col_mat = if (ci & 1u32) == 0u32 { 0u32 } else { 1u32 }
+        let col_rgb = if (ci & 1u32) == 0u32 { Vec3.new(0.60, 0.68, 0.80) } else { Vec3.new(0.86, 0.56, 0.26) }
+        append_fluted_column(mut verts, mut indices, cr * ca, cr * sa, FLOOR_Y, 2.25, 0.22, 32u32, 32u32, col_rgb, col_mat)
+    }
+
+    // 5. Thirty-six orbiting crystal shards
+    let shard_count: u32 = 36u32
+    for s in 0u32..shard_count {
+        let ang = (s.to_f32() / shard_count.to_f32()) * tau + time_s * 0.45
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let rad = 3.25 + 0.18 * std.f32.sin(time_s * 2.0 + s.to_f32() * 1.2)
+        let sy = 0.62 * sa + 0.24 * std.f32.sin(time_s * 2.6 + s.to_f32() * 1.7)
+        let col = if (s % 3u32) == 0u32 { Vec3.new(0.18, 1.45, 1.85) }
+                  else if (s % 3u32) == 1u32 { Vec3.new(1.75, 0.85, 0.22) }
+                  else { Vec3.new(1.55, 0.28, 1.25) }
+        append_crystal_shard(mut verts, mut indices, Vec3.new(rad * ca, sy, rad * sa), 0.11, 0.24, col)
+    }
+
+    append_floor_grid(mut verts, mut indices, FLOOR_Y, 32.0, 16u32)
+}
+
 pub fn build_hero_scene() -> Mesh {
     let verts = Vec.with_capacity<Vertex>(14000u64)
     let indices = Vec.with_capacity<u32>(75000u64)

@@ -1,0 +1,289 @@
+namespace brooom
+
+// Procedural 128x128 RGBA8 PBR textures + Sobel height-to-normal maps + 3-level mip chain.
+// Strictly OS-free and zero-allocation during sampling so both native and Wasm share it verbatim.
+
+pub const TEX_SIZE: u32 = 128u32
+pub const TEX_MASK: u32 = 127u32
+
+pub struct TexBank {
+    pub size: u32 = TEX_SIZE
+    pub metal_albedo: Vec<u32> = []
+    pub metal_mip1: Vec<u32> = []
+    pub metal_mip2: Vec<u32> = []
+    pub metal_norm: Vec<u32> = []
+    pub gold_albedo: Vec<u32> = []
+    pub gold_mip1: Vec<u32> = []
+    pub gold_mip2: Vec<u32> = []
+    pub gold_norm: Vec<u32> = []
+    pub floor_albedo: Vec<u32> = []
+    pub floor_mip1: Vec<u32> = []
+    pub floor_mip2: Vec<u32> = []
+    pub floor_norm: Vec<u32> = []
+}
+
+@inline
+priv fn hash2_u32(x: u32, y: u32, seed: u32) -> f32 {
+    let h = x.wrapping_mul(374761393u32)
+        .wrapping_add(y.wrapping_mul(668265263u32))
+        .wrapping_add(seed.wrapping_mul(1442695041u32))
+    let h2 = (h ^ (h >> 13u32)).wrapping_mul(1274126177u32)
+    let bits = (h2 ^ (h2 >> 16u32)) & 0xFFFFu32
+    bits.to_f32() / 65535.0
+}
+
+priv fn build_mip_half(src: [u32], src_size: u32) -> Vec<u32> {
+    let dst_size = src_size / 2u32
+    let out = Vec.with_capacity<u32>((dst_size * dst_size).to_u64())
+    let su = src_size.to_u64()
+    for y in 0u32..dst_size {
+        let sy = (y * 2u32).to_u64()
+        for x in 0u32..dst_size {
+            let sx = (x * 2u32).to_u64()
+            let p00 = src[sy * su + sx]
+            let p10 = src[sy * su + sx + 1u64]
+            let p01 = src[(sy + 1u64) * su + sx]
+            let p11 = src[(sy + 1u64) * su + sx + 1u64]
+            let r = ((p00 & 0xFFu32) + (p10 & 0xFFu32) + (p01 & 0xFFu32) + (p11 & 0xFFu32)) >> 2u32
+            let g = (((p00 >> 8u32) & 0xFFu32) + ((p10 >> 8u32) & 0xFFu32) + ((p01 >> 8u32) & 0xFFu32) + ((p11 >> 8u32) & 0xFFu32)) >> 2u32
+            let b = (((p00 >> 16u32) & 0xFFu32) + ((p10 >> 16u32) & 0xFFu32) + ((p01 >> 16u32) & 0xFFu32) + ((p11 >> 16u32) & 0xFFu32)) >> 2u32
+            out.push(pack_rgba8(r.to_u8(), g.to_u8(), b.to_u8(), 255u8))
+        }
+    }
+    out
+}
+
+priv fn height_to_normal_map(heights: [f32], size: u32, strength: f32) -> Vec<u32> {
+    let mask = size - 1u32
+    let su = size.to_u64()
+    let out = Vec.with_capacity<u32>(su * su)
+    for y in 0u32..size {
+        let ym = ((y.wrapping_sub(1u32)) & mask).to_u64() * su
+        let y0 = y.to_u64() * su
+        let yp = ((y + 1u32) & mask).to_u64() * su
+        for x in 0u32..size {
+            let xm = ((x.wrapping_sub(1u32)) & mask).to_u64()
+            let x0 = x.to_u64()
+            let xp = ((x + 1u32) & mask).to_u64()
+
+            // Sobel 3x3 height gradient
+            let tl = heights[ym + xm]; let tc = heights[ym + x0]; let tr = heights[ym + xp]
+            let ml = heights[y0 + xm];                            let mr = heights[y0 + xp]
+            let bl = heights[yp + xm]; let bc = heights[yp + x0]; let br = heights[yp + xp]
+
+            let dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+            let dy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+            let n = Vec3.normalize(Vec3.new(-dx * strength, -dy * strength, 1.0))
+            let nr = clamp_f32((n.x * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let ng = clamp_f32((n.y * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let nb = clamp_f32((n.z * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            out.push(pack_rgba8(nr, ng, nb, 255u8))
+        }
+    }
+    out
+}
+
+priv fn gen_metal_textures(size: u32) -> (Vec<u32>, Vec<u32>) {
+    let n = (size * size).to_u64()
+    let albedo = Vec.with_capacity<u32>(n)
+    let heights = Vec.with_capacity<f32>(n)
+    let fs = size.to_f32()
+    let tau = std.f32.TAU
+
+    for y in 0u32..size {
+        let v = y.to_f32() / fs
+        let brush_row = hash2_u32(0u32, y, 17u32) * 0.14
+        for x in 0u32..size {
+            let u = x.to_f32() / fs
+            let micro = hash2_u32(x, y, 31u32) * 0.06
+            let streak = 0.5 + 0.5 * std.f32.sin(v * tau * 14.0 + brush_row * 6.0)
+            let seam_u = std.f32.abs(fract_f32(u * 4.0) - 0.5)
+            let seam_v = std.f32.abs(fract_f32(v * 2.0) - 0.5)
+            let groove_u = smoothstep_f32(0.44, 0.495, seam_u)
+            let groove_v = smoothstep_f32(0.43, 0.495, seam_v)
+            let groove = if groove_u > groove_v { groove_u } else { groove_v }
+
+            // Machined rivets near panel corners
+            let ru = fract_f32(u * 4.0) - 0.14
+            let rv = fract_f32(v * 2.0) - 0.16
+            let r_d = std.f32.sqrt(ru * ru + rv * rv)
+            let rivet = 1.0 - smoothstep_f32(0.035, 0.06, r_d)
+
+            let h = 0.62 + streak * 0.10 + brush_row * 0.35 + micro * 0.25 - groove * 0.42 + rivet * 0.24
+            heights.push(clamp_f32(h, 0.0, 1.0))
+
+            // Subtle steel albedo tint; alpha stores smoothness modifier (roughness inverse)
+            let tone = clamp_f32(0.72 + streak * 0.14 + brush_row * 0.22 - groove * 0.42 + rivet * 0.14, 0.28, 0.96)
+            let cr = clamp_f32(tone * 0.96 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cg = clamp_f32(tone * 0.99 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cb = clamp_f32(tone * 1.04 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let rough = clamp_f32((0.22 + groove * 0.45 + (1.0 - streak) * 0.10) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            albedo.push(pack_rgba8(cr, cg, cb, rough))
+        }
+    }
+    let norm = height_to_normal_map(heights.view_of(), size, 2.4)
+    (albedo, norm)
+}
+
+priv fn gen_gold_textures(size: u32) -> (Vec<u32>, Vec<u32>) {
+    let n = (size * size).to_u64()
+    let albedo = Vec.with_capacity<u32>(n)
+    let heights = Vec.with_capacity<f32>(n)
+    let fs = size.to_f32()
+    let tau = std.f32.TAU
+
+    for y in 0u32..size {
+        let v = y.to_f32() / fs
+        for x in 0u32..size {
+            let u = x.to_f32() / fs
+            let grain = hash2_u32(x, y, 73u32) * 0.08
+            // Hammered filigree waves running along energy conduit & gold gimbal ring
+            let wave1 = std.f32.sin(u * tau * 8.0 + std.f32.sin(v * tau * 4.0) * 1.35)
+            let wave2 = std.f32.cos(v * tau * 6.0 - std.f32.sin(u * tau * 8.0) * 0.85)
+            let ridge = clamp_f32(0.5 + 0.5 * (wave1 * wave2), 0.0, 1.0)
+            let band = smoothstep_f32(0.35, 0.72, 0.5 + 0.5 * std.f32.sin(v * tau * 2.0))
+            let h = 0.45 + ridge * 0.34 + band * 0.16 + grain * 0.25
+            heights.push(clamp_f32(h, 0.0, 1.0))
+
+            let warm = clamp_f32(0.58 + ridge * 0.30 + band * 0.10 - grain * 0.2, 0.32, 0.96)
+            let cr = clamp_f32(warm * 1.05 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cg = clamp_f32(warm * 0.90 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cb = clamp_f32(warm * 0.74 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let rough = clamp_f32((0.28 + (1.0 - ridge) * 0.24) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            albedo.push(pack_rgba8(cr, cg, cb, rough))
+        }
+    }
+    let norm = height_to_normal_map(heights.view_of(), size, 2.8)
+    (albedo, norm)
+}
+
+priv fn gen_floor_textures(size: u32) -> (Vec<u32>, Vec<u32>) {
+    let n = (size * size).to_u64()
+    let albedo = Vec.with_capacity<u32>(n)
+    let heights = Vec.with_capacity<f32>(n)
+    let fs = size.to_f32()
+
+    for y in 0u32..size {
+        let v = y.to_f32() / fs
+        for x in 0u32..size {
+            let u = x.to_f32() / fs
+            let micro = hash2_u32(x, y, 131u32) * 0.07
+            // Hexagonal deck plate tiling approximation
+            let px = u * 4.0
+            let py = v * 4.0
+            let cell_row = std.f32.floor(py).to_i32()
+            let sx = if (cell_row & 1i32) != 0i32 { px + 0.5 } else { px }
+            let fx = std.f32.abs(fract_f32(sx) - 0.5)
+            let fy = std.f32.abs(fract_f32(py) - 0.5)
+            let edge_d = std.f32.max(fx * 0.866 + fy * 0.5, fy)
+            let seam = smoothstep_f32(0.41, 0.49, edge_d)
+            let bevel = 1.0 - seam
+
+            let h = 0.78 * bevel + micro * 0.35 + 0.10
+            heights.push(clamp_f32(h, 0.0, 1.0))
+
+            let shade = clamp_f32(0.42 + bevel * 0.24 + micro * 0.20 - seam * 0.34, 0.14, 0.78)
+            let cr = clamp_f32(shade * 0.78 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cg = clamp_f32(shade * 0.90 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let cb = clamp_f32(shade * 1.10 * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            let rough = clamp_f32((0.26 + seam * 0.48) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            albedo.push(pack_rgba8(cr, cg, cb, rough))
+        }
+    }
+    let norm = height_to_normal_map(heights.view_of(), size, 2.2)
+    (albedo, norm)
+}
+
+pub fn TexBank.new() -> TexBank {
+    let (metal_albedo, metal_norm) = gen_metal_textures(TEX_SIZE)
+    let metal_mip1 = build_mip_half(metal_albedo.view_of(), TEX_SIZE)
+    let metal_mip2 = build_mip_half(metal_mip1.view_of(), TEX_SIZE / 2u32)
+
+    let (gold_albedo, gold_norm) = gen_gold_textures(TEX_SIZE)
+    let gold_mip1 = build_mip_half(gold_albedo.view_of(), TEX_SIZE)
+    let gold_mip2 = build_mip_half(gold_mip1.view_of(), TEX_SIZE / 2u32)
+
+    let (floor_albedo, floor_norm) = gen_floor_textures(TEX_SIZE)
+    let floor_mip1 = build_mip_half(floor_albedo.view_of(), TEX_SIZE)
+    let floor_mip2 = build_mip_half(floor_mip1.view_of(), TEX_SIZE / 2u32)
+
+    TexBank {
+        size: TEX_SIZE
+        metal_albedo, metal_mip1, metal_mip2, metal_norm
+        gold_albedo, gold_mip1, gold_mip2, gold_norm
+        floor_albedo, floor_mip1, floor_mip2, floor_norm
+    }
+}
+
+// Zero-allocation bilinear texture lookup (returns RGB in [0, 1] + alpha roughness in w).
+@inline
+pub fn sample_tex_bilinear_rgba(pix: [u32], size: u32, u: f32, v: f32) -> Vec4 {
+    if pix.len() == 0u64 || size == 0u32 {
+        return Vec4.new(1.0, 1.0, 1.0, 0.25)
+    }
+    let mask = size - 1u32
+    let fs = size.to_f32()
+    let fx = fract_f32(u) * fs - 0.5
+    let fy = fract_f32(v) * fs - 0.5
+    let ix0 = std.f32.floor(fx).to_i32()
+    let iy0 = std.f32.floor(fy).to_i32()
+    let tx = fx - ix0.to_f32()
+    let ty = fy - iy0.to_f32()
+    let itx = 1.0 - tx
+    let ity = 1.0 - ty
+
+    let x0 = (ix0.to_u32() & mask).to_u64()
+    let y0 = (iy0.to_u32() & mask).to_u64()
+    let x1 = ((ix0 + 1i32).to_u32() & mask).to_u64()
+    let y1 = ((iy0 + 1i32).to_u32() & mask).to_u64()
+    let su = size.to_u64()
+
+    let p00 = pix[y0 * su + x0]
+    let p10 = pix[y0 * su + x1]
+    let p01 = pix[y1 * su + x0]
+    let p11 = pix[y1 * su + x1]
+    let inv255: f32 = 1.0 / 255.0
+
+    let w00 = itx * ity * inv255
+    let w10 = tx * ity * inv255
+    let w01 = itx * ty * inv255
+    let w11 = tx * ty * inv255
+
+    let r = (p00 & 0xFFu32).to_f32() * w00 + (p10 & 0xFFu32).to_f32() * w10 + (p01 & 0xFFu32).to_f32() * w01 + (p11 & 0xFFu32).to_f32() * w11
+    let g = ((p00 >> 8u32) & 0xFFu32).to_f32() * w00 + ((p10 >> 8u32) & 0xFFu32).to_f32() * w10 + ((p01 >> 8u32) & 0xFFu32).to_f32() * w01 + ((p11 >> 8u32) & 0xFFu32).to_f32() * w11
+    let b = ((p00 >> 16u32) & 0xFFu32).to_f32() * w00 + ((p10 >> 16u32) & 0xFFu32).to_f32() * w10 + ((p01 >> 16u32) & 0xFFu32).to_f32() * w01 + ((p11 >> 16u32) & 0xFFu32).to_f32() * w11
+    let a = ((p00 >> 24u32) & 0xFFu32).to_f32() * w00 + ((p10 >> 24u32) & 0xFFu32).to_f32() * w10 + ((p01 >> 24u32) & 0xFFu32).to_f32() * w01 + ((p11 >> 24u32) & 0xFFu32).to_f32() * w11
+    Vec4.new(r, g, b, a)
+}
+
+@inline
+pub fn sample_tex_bilinear(pix: [u32], size: u32, u: f32, v: f32) -> Vec3 {
+    let c = sample_tex_bilinear_rgba(pix, size, u, v)
+    Vec3.new(c.x, c.y, c.z)
+}
+
+@inline
+pub fn sample_normal_ts(pix: [u32], size: u32, u: f32, v: f32) -> Vec3 {
+    if pix.len() == 0u64 || size == 0u32 {
+        return Vec3.new(0.0, 0.0, 1.0)
+    }
+    let c = sample_tex_bilinear_rgba(pix, size, u, v)
+    Vec3.normalize(Vec3.new(c.x * 2.0 - 1.0, c.y * 2.0 - 1.0, c.z * 2.0 - 1.0))
+}
+
+// Rotates a tangent-space normal into world space using a stable orthonormal basis around N.
+@inline
+pub fn perturb_normal_world(n: Vec3, ts_n: Vec3, strength: f32) -> Vec3 {
+    let nn = Vec3.normalize(n)
+    let up = if std.f32.abs(nn.y) > 0.92 { Vec3.new(1.0, 0.0, 0.0) } else { Vec3.new(0.0, 1.0, 0.0) }
+    let t = Vec3.normalize(Vec3.cross(up, nn))
+    let b = Vec3.cross(nn, t)
+    let tx = ts_n.x * strength
+    let ty = ts_n.y * strength
+    let tz = ts_n.z
+    Vec3.normalize(Vec3.new(
+        t.x * tx + b.x * ty + nn.x * tz
+        t.y * tx + b.y * ty + nn.y * tz
+        t.z * tx + b.z * ty + nn.z * tz
+    ))
+}

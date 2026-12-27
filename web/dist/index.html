@@ -3,15 +3,16 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>BROOOM — Pure-Blood Wasm SIMD128 Software Vulkan Demo</title>
+<title>BROOOM v0.5 — Multi-Core Wasm SIMD128 Software Vulkan Engine</title>
 <style>
   :root {
-    --bg: #080912;
-    --panel: rgba(10, 13, 24, 0.80);
-    --border: rgba(145, 175, 225, 0.22);
+    --bg: #070811;
+    --panel: rgba(10, 13, 24, 0.82);
+    --border: rgba(145, 175, 225, 0.24);
     --accent: #ff3e60;
     --cyan: #38e0ff;
     --gold: #ffb248;
+    --mint: #4dffaa;
     --text: #f4f7fc;
     --muted: #93a7c7;
   }
@@ -35,32 +36,33 @@
     position: fixed; background: var(--panel);
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
     border: 1px solid var(--border); border-left: 3px solid var(--accent);
-    padding: 10px 14px; border-radius: 6px; font-size: 12px; line-height: 1.45;
+    padding: 9px 13px; border-radius: 6px; font-size: 11.5px; line-height: 1.42;
     box-shadow: 0 10px 30px rgba(0,0,0,0.45);
   }
-  .top-left { top: 18px; left: 18px; }
-  .top-left h1 { font-size: 17px; letter-spacing: 0.08em; margin-bottom: 2px; }
-  .top-left .sub { color: var(--cyan); font-size: 11px; letter-spacing: 0.06em; }
-  .top-right { top: 18px; right: 18px; border-left-color: var(--cyan); text-align: right; }
+  .top-left { top: 16px; left: 16px; }
+  .top-left h1 { font-size: 16px; letter-spacing: 0.08em; margin-bottom: 2px; }
+  .top-left .sub { color: var(--cyan); font-size: 10.5px; letter-spacing: 0.05em; }
+  .top-right { top: 16px; right: 16px; border-left-color: var(--cyan); text-align: right; }
   .top-right .fps { font-size: 18px; font-weight: 700; }
-  .top-right .meta { color: var(--muted); font-size: 11px; }
+  .top-right .meta { color: var(--muted); font-size: 10.5px; }
   .controls {
-    bottom: 18px; left: 50%; transform: translateX(-50%);
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
-    border-left-color: var(--gold); max-width: calc(100vw - 36px);
+    bottom: 14px; left: 50%; transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center;
+    border-left-color: var(--gold); max-width: calc(100vw - 28px); padding: 8px 11px;
   }
   button, select {
     background: rgba(255,255,255,0.06); color: var(--text);
-    border: 1px solid rgba(255,255,255,0.16); padding: 6px 11px; border-radius: 4px;
-    font: inherit; font-size: 11px; cursor: pointer; letter-spacing: 0.04em;
+    border: 1px solid rgba(255,255,255,0.16); padding: 5px 9px; border-radius: 4px;
+    font: inherit; font-size: 10.5px; cursor: pointer; letter-spacing: 0.03em;
   }
-  button:hover, select:hover { background: rgba(255,255,255,0.13); }
-  button.active { background: rgba(56, 224, 255, 0.18); border-color: var(--cyan); color: #fff; }
-  button.accent.active { background: rgba(255, 62, 96, 0.22); border-color: var(--accent); }
-  input[type="range"] { width: 96px; accent-color: var(--cyan); }
+  button:hover, select:hover { background: rgba(255,255,255,0.14); }
+  button.active { background: rgba(56, 224, 255, 0.20); border-color: var(--cyan); color: #fff; }
+  button.accent.active { background: rgba(255, 62, 96, 0.24); border-color: var(--accent); }
+  button.mint.active { background: rgba(77, 255, 170, 0.18); border-color: var(--mint); }
+  input[type="range"] { width: 84px; accent-color: var(--cyan); }
   .hint {
-    bottom: 72px; left: 50%; transform: translateX(-50%); position: fixed;
-    font-size: 11px; color: var(--muted); letter-spacing: 0.05em; pointer-events: none;
+    bottom: 66px; left: 50%; transform: translateX(-50%); position: fixed;
+    font-size: 10.5px; color: var(--muted); letter-spacing: 0.05em; pointer-events: none;
   }
   .loading {
     position: fixed; inset: 0; display: flex; flex-direction: column;
@@ -71,15 +73,15 @@
 </head>
 <body>
 <div class="loading" id="loading">
-  <div style="font-size:18px;letter-spacing:.12em;">BROOOM</div>
-  <div style="font-size:12px;color:#38e0ff;">Loading Blood Wasm SIMD128 software renderer…</div>
+  <div style="font-size:18px;letter-spacing:.12em;">BROOOM v0.5</div>
+  <div style="font-size:12px;color:#38e0ff;">Loading Multi-Core Wasm SIMD128 Engine…</div>
 </div>
 
 <div class="stage"><canvas id="cv" width="640" height="360"></canvas></div>
 
 <div class="pill top-left">
-  <h1>BROOOM</h1>
-  <div class="sub" id="subline">WASM SIMD128 · BLOOD 0.0.19 · 0 UNSAFE</div>
+  <h1>BROOOM v0.5 // BLOOD</h1>
+  <div class="sub" id="subline">GGX PBR · NORMAL MAPS · PCF SHADOWS · 8×8 HI-Z</div>
 </div>
 
 <div class="pill top-right">
@@ -90,12 +92,24 @@
 <div class="hint">DRAG TO ORBIT · SCROLL TO ZOOM · KEYS 1–4 SWITCH PASS</div>
 
 <div class="pill controls">
-  <button class="accent active" data-mode="0">1 PBR + BLOOM</button>
+  <button class="accent active" data-mode="0">1 PBR+SHADOW</button>
   <button data-mode="3">2 4-PASS</button>
   <button data-mode="1">3 HEATMAP</button>
-  <button data-mode="2">4 SPIR-V VM</button>
+  <button data-mode="2">4 SPIR-V SIMD4</button>
   <input type="range" id="split" min="0" max="100" value="50" style="display:none;" />
+  <select id="sceneSel">
+    <option value="0" selected>REACTOR (12K)</option>
+    <option value="1">HYPER-ARRAY (100K)</option>
+  </select>
+  <button id="shdBtn" class="mint active">SHADOW</button>
+  <button id="fxaaBtn" class="mint active">FXAA</button>
   <button id="bloomBtn" class="active">BLOOM</button>
+  <select id="thrSel" title="Worker threads">
+    <option value="1">1T</option>
+    <option value="2">2T</option>
+    <option value="4" selected>4T</option>
+    <option value="8">8T</option>
+  </select>
   <button id="pauseBtn">PAUSE</button>
   <select id="resSel">
     <option value="480x270">480×270</option>
@@ -107,6 +121,7 @@
 
 <script>
 (async () => {
+  const qs = new URLSearchParams(location.search);
   const loading = document.getElementById('loading');
   const cv = document.getElementById('cv');
   const ctx = cv.getContext('2d');
@@ -114,7 +129,11 @@
   const metaEl = document.getElementById('meta');
   const subEl = document.getElementById('subline');
   const splitEl = document.getElementById('split');
+  const sceneSel = document.getElementById('sceneSel');
+  const shdBtn = document.getElementById('shdBtn');
+  const fxaaBtn = document.getElementById('fxaaBtn');
   const bloomBtn = document.getElementById('bloomBtn');
+  const thrSel = document.getElementById('thrSel');
   const pauseBtn = document.getElementById('pauseBtn');
   const resSel = document.getElementById('resSel');
   const modeBtns = [...document.querySelectorAll('button[data-mode]')];
@@ -124,13 +143,14 @@
     resp = await fetch('brooom.wasm');
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
   } catch (err) {
-    loading.innerHTML = `<div style="color:#ff3e60">Failed to load brooom.wasm (${err.message})</div><div style="font-size:11px;color:#93a7c7">Serve this folder over HTTP (e.g. python3 -m http.server)</div>`;
+    loading.innerHTML = `<div style="color:#ff3e60">Failed to load brooom.wasm (${err.message})</div><div style="font-size:11px;color:#93a7c7">Serve this folder over HTTP (python3 -m http.server)</div>`;
     return;
   }
   const bytes = await resp.arrayBuffer();
   const wasmKB = (bytes.byteLength / 1024).toFixed(1);
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  const ex = instance.exports;
+  const wasmMod = await WebAssembly.compile(bytes);
+  const mainInst = await WebAssembly.instantiate(wasmMod, {});
+  const ex = mainInst.exports;
   if (typeof ex.__wasm_call_ctors === 'function') ex.__wasm_call_ctors();
 
   let W = 640, H = 360, fbPtr = 0, fbBytes = 0;
@@ -140,28 +160,75 @@
     fbBytes = W * H * 4;
     fbPtr = ex.blood_alloc(fbBytes, 16) >>> 0;
   }
-  allocFb(W, H);
+  const initRes = qs.get('res') || '640x360';
+  if ([...resSel.options].some(o => o.value === initRes)) resSel.value = initRes;
+  const [iw, ih] = resSel.value.split('x').map(Number);
+  allocFb(iw, ih);
 
-  let mode = 0, bloomOn = 1, paused = false;
-  let yaw = 0.35, pitch = 0.24, dist = 7.2, velYaw = 0, velPitch = 0;
-  let dragging = false, lastX = 0, lastY = 0, simTime = 0.65;
-  let lastNow = performance.now(), smoothMs = 16;
+  const defaultThreads = Math.min(8, Math.max(2, navigator.hardwareConcurrency || 4));
+  let threadCount = Number(qs.get('threads') || defaultThreads);
+  if (![1, 2, 4, 8].includes(threadCount)) threadCount = 4;
+  thrSel.value = String(threadCount);
 
+  let mode = Number(qs.get('mode') || 0);
+  let sceneId = Number(qs.get('scene') || 0);
+  sceneSel.value = String(sceneId);
+  let shadowOn = qs.get('shadow') !== '0';
+  let fxaaOn = qs.get('fxaa') !== '0';
+  let bloomOn = qs.get('bloom') !== '0';
+  let paused = qs.get('shot') === '1';
+  let yaw = 0.28, pitch = 0.26, dist = sceneId === 1 ? 9.1 : 7.2;
+  let velYaw = 0, velPitch = 0, dragging = false, lastX = 0, lastY = 0, simTime = 0.65;
+  let lastNow = performance.now(), smoothMs = 28, frameId = 0;
+
+  let workers = [];
+  async function initWorkers(n) {
+    workers.forEach(w => w.terminate());
+    workers = [];
+    if (n <= 1) return;
+    const ready = [];
+    for (let i = 0; i < n; i++) {
+      const w = new Worker('worker.js');
+      ready.push(new Promise(res => {
+        const onInit = (ev) => { if (ev.data.type === 'ready') { w.removeEventListener('message', onInit); res(); } };
+        w.addEventListener('message', onInit);
+      }));
+      w.postMessage({ type: 'init', module: wasmMod });
+      workers.push(w);
+    }
+    await Promise.all(ready);
+  }
+  await initWorkers(threadCount);
+
+  function updateSub() {
+    const labels = {
+      0: 'GGX PBR · NORMAL MAPS · PCF SHADOWS · 8×8 HI-Z',
+      1: '32×32 SUPER-TILE HEATMAP · MULTI-CORE WASM',
+      2: '4-WIDE SIMD SPIR-V 1.3 SHADER VM · 0 UNSAFE',
+      3: '4-PASS: PBR / WIREFRAME / NORMALS / Z-DEPTH'
+    };
+    subEl.textContent = `${labels[mode] || labels[0]} · ${threadCount}T`;
+  }
   function setMode(m) {
     mode = m;
     modeBtns.forEach(b => b.classList.toggle('active', Number(b.dataset.mode) === m));
     splitEl.style.display = (m === 1) ? 'inline-block' : 'none';
-    const labels = {
-      0: 'WASM SIMD128 · HDRI CHROME · PLANAR REFL',
-      1: 'WASM SIMD128 · 32×32 SUPER-TILE HEATMAP',
-      2: 'WASM SIMD128 · SPIR-V 1.3 SHADER VM',
-      3: 'WASM SIMD128 · PBR / WIRE / NORMALS / DEPTH'
-    };
-    subEl.textContent = labels[m] || labels[0];
+    updateSub();
   }
+  setMode(mode);
+  shdBtn.classList.toggle('active', shadowOn);
+  fxaaBtn.classList.toggle('active', fxaaOn);
+  bloomBtn.classList.toggle('active', bloomOn);
+  pauseBtn.classList.toggle('active', paused);
+  pauseBtn.textContent = paused ? 'PLAY' : 'PAUSE';
+
   modeBtns.forEach(b => b.addEventListener('click', () => setMode(Number(b.dataset.mode))));
-  bloomBtn.addEventListener('click', () => { bloomOn = bloomOn ? 0 : 1; bloomBtn.classList.toggle('active', !!bloomOn); });
+  sceneSel.addEventListener('change', () => { sceneId = Number(sceneSel.value); dist = sceneId === 1 ? 9.1 : 7.2; });
+  shdBtn.addEventListener('click', () => { shadowOn = !shadowOn; shdBtn.classList.toggle('active', shadowOn); });
+  fxaaBtn.addEventListener('click', () => { fxaaOn = !fxaaOn; fxaaBtn.classList.toggle('active', fxaaOn); });
+  bloomBtn.addEventListener('click', () => { bloomOn = !bloomOn; bloomBtn.classList.toggle('active', bloomOn); });
   pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'PLAY' : 'PAUSE'; pauseBtn.classList.toggle('active', paused); });
+  thrSel.addEventListener('change', async () => { threadCount = Number(thrSel.value); await initWorkers(threadCount); updateSub(); });
   resSel.addEventListener('change', () => { const [rw, rh] = resSel.value.split('x').map(Number); allocFb(rw, rh); });
 
   window.addEventListener('keydown', e => {
@@ -180,27 +247,68 @@
     yaw += velYaw; pitch = Math.max(-0.1, Math.min(1.1, pitch + velPitch));
   });
   cv.addEventListener('pointerup', () => { dragging = false; });
-  cv.addEventListener('wheel', e => { e.preventDefault(); dist = Math.max(4.0, Math.min(12.5, dist + e.deltaY * 0.005)); }, { passive: false });
+  cv.addEventListener('wheel', e => { e.preventDefault(); dist = Math.max(4.0, Math.min(14.0, dist + e.deltaY * 0.005)); }, { passive: false });
+
+  async function renderOneFrame() {
+    const t0 = performance.now();
+    const fid = ++frameId;
+    const tilesY = Math.ceil(H / 32);
+    const flags = (shadowOn ? 1 : 0) | 2 | 4; // textures + Hi-Z always on, shadow toggleable
+    const splitX = (mode === 1) ? (Number(splitEl.value) / 100) * W : -1.0;
+    let tris = 0;
+
+    if (workers.length <= 1) {
+      tris = ex.brooom_wasm_render_band(W, H, 0, tilesY, simTime, yaw, pitch, dist, mode, splitX, sceneId, flags, fbPtr, W * H) >>> 0;
+    } else {
+      const n = Math.min(workers.length, tilesY);
+      const fbU32 = new Uint32Array(ex.memory.buffer, fbPtr, W * H);
+      const tasks = [];
+      for (let i = 0; i < n; i++) {
+        const tyStart = Math.floor((i * tilesY) / n);
+        const tyEnd = Math.floor(((i + 1) * tilesY) / n);
+        if (tyEnd <= tyStart) continue;
+        const w = workers[i];
+        tasks.push(new Promise(res => {
+          const onMsg = (ev) => {
+            const d = ev.data;
+            if (d.type === 'done' && d.frameId === fid) {
+              w.removeEventListener('message', onMsg);
+              fbU32.set(new Uint32Array(d.buf), d.yStart * W);
+              tris = d.tris;
+              res();
+            }
+          };
+          w.addEventListener('message', onMsg);
+          w.postMessage({ type: 'band', frameId: fid, width: W, height: H, tyStart, tyEnd, timeS: simTime, yaw, pitch, dist, mode, splitX, sceneId, flags });
+        }));
+      }
+      await Promise.all(tasks);
+    }
+
+    ex.brooom_wasm_post_fx(W, H, bloomOn ? 1 : 0, fxaaOn ? 1 : 0, mode, fbPtr, W * H);
+    const ms = performance.now() - t0;
+    smoothMs = smoothMs * 0.8 + ms * 0.2;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(ex.memory.buffer, fbPtr, fbBytes), W, H), 0, 0);
+    fpsEl.textContent = `${(smoothMs > 0.1 ? 1000 / smoothMs : 0).toFixed(1)} FPS`;
+    metaEl.textContent = `${smoothMs.toFixed(1)} ms · ${tris} tris · ${wasmKB} KB wasm · ${threadCount}T`;
+    document.body.dataset.rendered = '1';
+  }
 
   loading.classList.add('hidden');
-  function frame(now) {
+  await renderOneFrame();
+  async function loop(now) {
     const dt = Math.min(0.05, (now - lastNow) / 1000);
     lastNow = now;
     if (!paused) {
       simTime += dt;
       if (!dragging) { yaw += velYaw + dt * 0.25; pitch = Math.max(-0.1, Math.min(1.1, pitch + velPitch)); velYaw *= 0.92; velPitch *= 0.92; }
+      await renderOneFrame();
+    } else if (dragging) {
+      await renderOneFrame();
     }
-    const splitX = (mode === 1) ? (Number(splitEl.value) / 100) * W : -1.0;
-    const t0 = performance.now();
-    const tris = ex.brooom_wasm_render(W, H, simTime, yaw, pitch, dist, mode, splitX, bloomOn, fbPtr, W * H) >>> 0;
-    const ms = performance.now() - t0;
-    smoothMs = smoothMs * 0.85 + ms * 0.15;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(ex.memory.buffer, fbPtr, fbBytes), W, H), 0, 0);
-    fpsEl.textContent = `${(smoothMs > 0.1 ? 1000 / smoothMs : 0).toFixed(1)} FPS`;
-    metaEl.textContent = `${smoothMs.toFixed(1)} ms · ${tris} tris · ${wasmKB} KB wasm`;
-    requestAnimationFrame(frame);
+    requestAnimationFrame(loop);
   }
-  requestAnimationFrame(frame);
+  requestAnimationFrame(loop);
 })();
 </script>
 </body>

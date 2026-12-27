@@ -65,8 +65,11 @@ still: build shader
 	./target/brooom still
 
 wasm:
+	cp src/math.blood src/vk.blood src/tex.blood src/shadow.blood src/spirv.blood src/rast.blood src/scene.blood web/src/
 	cd web && BLOOD_CC=$(WASM_CC) BLOOD_WASM_LD=$(WASM_LD) \
 		$(BLOOD) build brooom.brooom_wasm_render --release --target wasm32-unknown-unknown --emit cdylib -o dist/brooom.wasm
+	@printf "wasm raw:  %s bytes\n" "$$(wc -c < web/dist/brooom.wasm | tr -d ' ')"
+	@printf "wasm gzip: %s bytes\n" "$$(gzip -c web/dist/brooom.wasm | wc -c | tr -d ' ')"
 
 clean:
 	rm -rf target .blood web/.blood
