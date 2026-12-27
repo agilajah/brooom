@@ -277,9 +277,11 @@ pub fn setup_triangles_spirv_vert(
     }
 }
 
-pub fn setup_triangles(
+pub fn setup_triangles_range(
     verts: [Vertex],
     indices: [u32],
+    tri_start: u64,
+    tri_end: u64,
     vp: Mat4,
     model: Mat4,
     width: u32,
@@ -288,15 +290,15 @@ pub fn setup_triangles(
 ) {
     let mvp = Mat4.mul(vp, model)
     out_tris.clear()
-    let tri_count = indices.len() / 3u64
+    let total = indices.len() / 3u64
+    let end = if tri_end > total { total } else { tri_end }
 
-    for t in 0..tri_count {
+    for t in tri_start..end {
         let base = t * 3u64
         let v0 = verts[indices[base].to_u64()]
         let v1 = verts[indices[base + 1u64].to_u64()]
         let v2 = verts[indices[base + 2u64].to_u64()]
 
-        // Reactor floor vertices are pre-transformed in world space when model is identity.
         let base_mat = v0.material & 15u32
         let clip_mat = if base_mat == 2u32 { vp } else { mvp }
         let m_mat = if base_mat == 2u32 { Mat4.identity() } else { model }
@@ -327,6 +329,18 @@ pub fn setup_triangles(
         }
         clip_and_push_tri(cv0, cv1, cv2, width, height, mut out_tris)
     }
+}
+
+pub fn setup_triangles(
+    verts: [Vertex],
+    indices: [u32],
+    vp: Mat4,
+    model: Mat4,
+    width: u32,
+    height: u32,
+    mut out_tris: Vec<TriSetup>,
+) {
+    setup_triangles_range(verts, indices, 0u64, indices.len() / 3u64, vp, model, width, height, mut out_tris)
 }
 
 // Neon distinct worker palettes for the live Super-Tile Heatmap mode.
@@ -989,8 +1003,26 @@ priv fn shade_metal_wave4(
     (aces_srgb_u32x4(cr), aces_srgb_u32x4(cg), aces_srgb_u32x4(cb))
 }
 
-// Wide-wave 4-lane SIMD tile rasterizer.
-// Strictly zero heap allocations (verified by @budget(max_heap_allocs: 0) test).
+// Recompute max depth for an 8x8 sub-block (4x4 grid inside a 32x32 tile) — zero heap allocs.
+@inline
+priv fn update_hiz_block(depth_tile: [f32], bx: u32, by: u32) -> f32 {
+    let x0 = bx * 8u32
+    let y0 = by * 8u32
+    let m0 = std.simd.f32x4.splat(0.0)
+    let m1 = std.simd.f32x4.splat(0.0)
+    for ry in 0u32..8u32 {
+        let idx = ((y0 + ry) * TILE_SIZE + x0).to_u64()
+        m0 = std.simd.f32x4.max(m0, std.simd.f32x4.load_slice(depth_tile, idx))
+        m1 = std.simd.f32x4.max(m1, std.simd.f32x4.load_slice(depth_tile, idx + 4u64))
+    }
+    let ma = std.simd.f32x4.to_array(std.simd.f32x4.max(m0, m1))
+    let a = if ma[0u64] > ma[1u64] { ma[0u64] } else { ma[1u64] }
+    let b = if ma[2u64] > ma[3u64] { ma[2u64] } else { ma[3u64] }
+    if a > b { a } else { b }
+}
+
+// Wide-wave 4-lane SIMD tile rasterizer with stack-allocated 8x8 Hi-Z sub-tile occlusion.
+// Returns count of triangles culled by Hi-Z. Strictly zero heap allocations!
 pub fn rasterize_tile_simd(
     tris: [TriSetup],
     bin_indices: [u32],
@@ -1013,7 +1045,7 @@ pub fn rasterize_tile_simd(
     shadow_depth: [f32],
     shadow_size: u32,
     light_vp: Mat4,
-) {
+) -> u64 {
     let tile_ox = tile_x * TILE_SIZE
     let tile_oy = tile_y * TILE_SIZE
     let tile_end_x = tile_ox + TILE_SIZE
@@ -1028,6 +1060,9 @@ pub fn rasterize_tile_simd(
     let show_heat = params.shade_mode == SHADE_HEATMAP_SPLIT && params.heatmap_split_x >= 0.0
     let wt = worker_tint_rgb(worker_id)
     let heat_density = clamp_f32(bin_indices.len().to_f32() / 110.0, 0.0, 1.0)
+    let use_hiz = (params.flags & FLAG_HIZ) != 0u32
+    let hiz_max: [f32; 16] = [1.0; 16]
+    let hiz_culled: u64 = 0u64
 
     for bi in 0..bin_indices.len() {
         let tri_idx = bin_indices[bi].to_u64()
@@ -1042,6 +1077,28 @@ pub fn rasterize_tile_simd(
         if max_x <= min_x || max_y <= min_y {
             continue
         }
+
+        // 8x8 Sub-Tile Hi-Z occlusion rejection (skip triangles strictly behind all covered blocks!)
+        let bx0 = (min_x - tile_ox) >> 3u32
+        let bx1 = (max_x - 1u32 - tile_ox) >> 3u32
+        let by0 = (min_y - tile_oy) >> 3u32
+        let by1 = (max_y - 1u32 - tile_oy) >> 3u32
+        if use_hiz {
+            let tmin_z = std.f32.min(tri.z0, std.f32.min(tri.z1, tri.z2))
+            let max_bz: f32 = 0.0
+            for hy in by0..=by1 {
+                let hrow = hy * 4u32
+                for hx in bx0..=bx1 {
+                    let bz = hiz_max[(hrow + hx).to_u64()]
+                    if bz > max_bz { max_bz = bz }
+                }
+            }
+            if tmin_z >= max_bz {
+                hiz_culled = hiz_culled + 1u64
+                continue
+            }
+        }
+        let tri_wrote_z = false
 
         let local_min_x = min_x - tile_ox
         let wave_start_lx = local_min_x & 0xFFFF_FFFCu32
@@ -1095,6 +1152,7 @@ pub fn rasterize_tile_simd(
                     let z_mask = std.simd.boolx4.bitmask(z_pass)
 
                     if z_mask != 0u32 {
+                        tri_wrote_z = true
                         let new_d4 = std.simd.f32x4.select(z_pass, z4, old_d4)
                         std.simd.f32x4.store_slice(new_d4, mut depth_tile, idx0)
 
@@ -1327,6 +1385,15 @@ pub fn rasterize_tile_simd(
                 px = px + 4u32
             }
         }
+        if use_hiz && tri_wrote_z {
+            for hy in by0..=by1 {
+                let hrow = hy * 4u32
+                for hx in bx0..=bx1 {
+                    let slot = (hrow + hx).to_u64()
+                    hiz_max[slot] = update_hiz_block(depth_tile, hx, hy)
+                }
+            }
+        }
     }
 
     // Glowing vertical scanner divider(s) for Heatmap Split or 4-Pass Diagnostic mode.
@@ -1340,6 +1407,7 @@ pub fn rasterize_tile_simd(
         draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, q2, 255u8, 178u8, 72u8)
         draw_glow_divider(mut color_tile, tile_ox, tile_oy, params.width, params.height, q3, 188u8, 92u8, 255u8)
     }
+    hiz_culled
 }
 
 priv fn draw_glow_divider(

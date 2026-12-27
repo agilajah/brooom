@@ -20,7 +20,7 @@ priv fn zero_alloc_tile_kernel(
     shadow_size: u32,
     light_vp: Mat4,
 ) {
-    rasterize_tile_simd(
+    let _c = rasterize_tile_simd(
         tris, bin, 0u32, 0u32, params, 0u32, mut color_tile, mut depth_tile, .None, mut vm, mut vm4,
         tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
         shadow_depth, shadow_size, light_vp,
@@ -338,6 +338,49 @@ test "SpirvVm handles OpBranchConditional and OpPhi control flow" {
     }
     assert std.f32.abs(hi.x - 0.9) < 0.001
     assert std.f32.abs(lo.x - 0.1) < 0.001
+}
+
+test "8x8 Hi-Z culls occluded back triangle cleanly" {
+    let verts: Vec<Vertex> = [
+        // Front opaque quad covering whole 32x32 tile at closer depth
+        Vertex { pos: Vec3.new(-1.0, -1.0, 0.2), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.9, 0.3) }
+        Vertex { pos: Vec3.new(1.0, -1.0, 0.2), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.9, 0.3) }
+        Vertex { pos: Vec3.new(1.0, 1.0, 0.2), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.9, 0.3) }
+        Vertex { pos: Vec3.new(-1.0, 1.0, 0.2), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(0.2, 0.9, 0.3) }
+        // Back triangle strictly behind front quad
+        Vertex { pos: Vec3.new(-0.5, -0.5, 0.8), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(1.0, 0.1, 0.1) }
+        Vertex { pos: Vec3.new(0.5, -0.5, 0.8), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(1.0, 0.1, 0.1) }
+        Vertex { pos: Vec3.new(0.0, 0.5, 0.8), normal: Vec3.new(0.0, 0.0, 1.0), color: Vec3.new(1.0, 0.1, 0.1) }
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    let tris: Vec<TriSetup> = []
+    setup_triangles(verts.view_of(), indices.view_of(), Mat4.identity(), Mat4.identity(), 32u32, 32u32, mut tris)
+    assert tris.len() == 3u64
+    let bin: Vec<u32> = [0u32, 1u32, 2u32]
+    let color: Vec<u32> = []; let depth: Vec<f32> = []
+    for _i in 0u64..TILE_PIXELS { color.push(0xFF00_0000u32); depth.push(1.0) }
+    let empty_u: [u32; 0] = []; let empty_f: [f32; 0] = []
+    let vm = SpirvVm.new(0u32, 0u32); let vm4 = SpirvVm4.new(0u32, 0u32)
+    let params = FrameParams { width: 32u32, height: 32u32, shade_mode: SHADE_STUDIO_SIMD, eye: Vec3.new(0.0, 0.0, 2.0), flags: FLAG_HIZ }
+    let culled = rasterize_tile_simd(
+        tris.view_of(), bin.view_of(), 0u32, 0u32, params, 0u32, mut color, mut depth, .None, mut vm, mut vm4,
+        0u32, empty_u, empty_u, empty_u, empty_u, empty_u, empty_u, empty_f, 0u32, Mat4.identity(),
+    )
+    assert culled >= 1u64
+}
+
+test "stress scene builds over 100k triangles and setup_triangles_range matches full setup" {
+    let verts: Vec<Vertex> = []
+    let indices: Vec<u32> = []
+    build_stress_scene_100k(0.65, mut verts, mut indices)
+    let tri_count = indices.len() / 3u64
+    assert tri_count >= 100000u64
+
+    let full: Vec<TriSetup> = []
+    let part: Vec<TriSetup> = []
+    setup_triangles(verts.view_of(), indices.view_of(), Mat4.identity(), Mat4.identity(), 64u32, 64u32, mut full)
+    setup_triangles_range(verts.view_of(), indices.view_of(), 0u64, tri_count, Mat4.identity(), Mat4.identity(), 64u32, 64u32, mut part)
+    assert full.len() == part.len()
 }
 
 // Statistical benchmark harnesses for `blood bench`

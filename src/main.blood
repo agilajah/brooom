@@ -263,6 +263,94 @@ priv fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } {
     std.sys.Stdio.eprintln("FXAA      : ${fmt_ms(avg_fxaa)} ms/frame (parallel 5-tap edge AA)")
 }
 
+priv fn run_bench_100k() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    let verts = Vec.with_capacity<Vertex>(64000u64)
+    let indices = Vec.with_capacity<u32>(360000u64)
+    build_stress_scene_100k(0.65, mut verts, mut indices)
+    let sched = SuperTileScheduler.new(HERO_W, HERO_H)
+    let fb = make_rgba_fb(HERO_W, HERO_H)
+    let bloom = BloomBuffers.new(HERO_W, HERO_H)
+    let proj = Mat4.perspective(0.80, HERO_W.to_f32() / HERO_H.to_f32(), 0.2, 100.0)
+    let eye = Vec3.new(0.0, 2.05, 8.8)
+    let vp = Mat4.mul(proj, Mat4.look_at(eye, Vec3.new(0.0, -0.35, 0.0), Vec3.new(0.0, 1.0, 0.0)))
+    let model = Mat4.identity()
+    let params = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_STUDIO_SIMD, eye, time_s: 0.65, heatmap_split_x: -1.0 }
+
+    let _w1 = SuperTileScheduler.render_frame_single_threaded(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb)
+    let _w2 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb, 8u32)
+
+    let iters: u32 = 4u32
+    let t1_start = std.perf.now_ns()
+    for _i in 0u32..iters {
+        let _s = SuperTileScheduler.render_frame_single_threaded(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb)
+    }
+    let avg_1 = (std.perf.now_ns() - t1_start) / iters.to_u64()
+
+    let tm_start = std.perf.now_ns()
+    let last_mt = FrameStats {}
+    for _i in 0u32..iters {
+        last_mt = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb, 8u32)
+    }
+    let avg_mt = (std.perf.now_ns() - tm_start) / iters.to_u64()
+    let cores = SuperTileScheduler.count_worker_tiles(sched)
+    apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.56)
+    apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, last_mt, "HYPER-REACTOR 100K", "HI-Z 8X8 OCCLUSION * PARALLEL SETUP * 0 ALLOC", cores, SHADE_STUDIO_SIMD)
+    std.sys.Fs.write("target/hero_stress_100k.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
+
+    let fps_1 = 1.0e9 / avg_1.to_f64()
+    let fps_mt = 1.0e9 / avg_mt.to_f64()
+    let speedup = avg_1.to_f64() / avg_mt.to_f64()
+    std.sys.Stdio.eprintln("=== BROOOM 100K+ Hyper-Reactor Bench (${HERO_W}x${HERO_H}, ${last_mt.tri_visible}/${last_mt.tri_input} tris, ${last_mt.active_tiles}/${last_mt.total_tiles} tiles) ===")
+    std.sys.Stdio.eprintln("1-thread  : ${fmt_ms(avg_1)} ms/frame | ${fps_1} FPS")
+    std.sys.Stdio.eprintln("8-workers : ${fmt_ms(avg_mt)} ms/frame | ${fps_mt} FPS | speedup ${speedup}x | Hi-Z culled=${last_mt.hiz_culled} | hot-loop allocs=${last_mt.hot_allocs}")
+    std.sys.Stdio.eprintln("wrote target/hero_stress_100k.png")
+}
+
+priv fn parse_u32_simple(s: str, fallback: u32) -> u32 {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 { return fallback }
+    let acc: u32 = 0u32
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return fallback }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    if acc == 0u32 { fallback } else { acc }
+}
+
+priv fn run_render_batch(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let frames = if args.len() > 1u64 { parse_u32_simple(args[1u64], 4u32) } else { 4u32 }
+    let out_dir: str = if args.len() > 2u64 { args[2u64].clone() } else { "target/batch" }
+    let w = if args.len() > 3u64 { parse_u32_simple(args[3u64], HERO_W) } else { HERO_W }
+    let h = if args.len() > 4u64 { parse_u32_simple(args[4u64], HERO_H) } else { HERO_H }
+    let scene_name: str = if args.len() > 5u64 { args[5u64].clone() } else { "reactor" }
+    let use_100k = scene_name == "stress100k"
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    let verts = Vec.with_capacity<Vertex>(64000u64)
+    let indices = Vec.with_capacity<u32>(360000u64)
+    let sched = SuperTileScheduler.new(w, h)
+    let fb = make_rgba_fb(w, h)
+    let bloom = BloomBuffers.new(w, h)
+    let t0 = std.perf.now_ns()
+    for f in 0u32..frames {
+        let time_s = f.to_f32() / 30.0
+        if use_100k { build_stress_scene_100k(time_s, mut verts, mut indices) }
+        else { build_reactor_frame_mesh(time_s, true, mut verts, mut indices) }
+        let (vp, model, eye) = build_scene_matrices(w, h, time_s)
+        let params = FrameParams { width: w, height: h, shade_mode: SHADE_STUDIO_SIMD, eye, time_s, heatmap_split_x: -1.0 }
+        let _st = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, params, .None, mut fb, 8u32)
+        apply_bloom_and_vignette(mut fb, w, h, mut bloom, 0.56)
+        apply_fxaa_parallel(mut fb, w, h, mut bloom)
+        let path = "${out_dir}/frame_${f}.png"
+        std.sys.Fs.write(path, encode_png_rgba(fb.view_of(), w, h))?
+    }
+    let dt = std.perf.now_ns() - t0
+    std.sys.Stdio.eprintln("render-batch: wrote ${frames} frames (${w}x${h}, scene=${scene_name}) to ${out_dir} in ${fmt_ms(dt)} ms")
+}
+
 @derive(Copy)
 priv struct BenchTri {
     e0_dx: f32 = 0.0, e0_dy: f32 = 0.0, e0_c: f32 = 0.0
@@ -416,8 +504,12 @@ pub fn main() {
                     run_bench()
                 } else if cmd == "bench-compare" {
                     run_bench_compare()
+                } else if cmd == "bench-100k" {
+                    run_bench_100k()?
+                } else if cmd == "render-batch" {
+                    run_render_batch(args.view_of())?
                 } else {
-                    std.sys.Stdio.eprintln("usage: brooom [still | video | bench | bench-compare]")
+                    std.sys.Stdio.eprintln("usage: brooom [still | video | bench | bench-compare | bench-100k | render-batch <frames> <out_dir> [w] [h] [scene]]")
                 }
             } catch {
                 std.sys.IoError { .. } => {

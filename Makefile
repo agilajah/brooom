@@ -19,7 +19,7 @@ endif
 ICD_LIB := $(CURDIR)/target/libvulkan_brooom.$(SHLIB_EXT)
 ICD_JSON := $(CURDIR)/target/brooom_icd.json
 
-.PHONY: all check test build shader icd vulkaninfo vk-app bench still wasm clean
+.PHONY: all check test build shader icd vulkaninfo vk-app bench bench-100k still wasm clean
 
 all: check test build shader icd wasm
 
@@ -57,6 +57,9 @@ bench: build
 	./target/brooom bench
 	./target/brooom bench-compare
 	./target/c_rast_bench
+
+bench-100k: build
+	./target/brooom bench-100k
 
 still: build shader
 	./target/brooom still

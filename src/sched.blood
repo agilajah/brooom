@@ -5,6 +5,7 @@ pub struct TileSurface {
     pub tile_x: u32 = 0u32
     pub tile_y: u32 = 0u32
     pub worker_slot: u32 = 0u32
+    pub hiz_culled: u64 = 0u64
     pub bin: Vec<u32> = []
     pub color: Vec<u32> = []
     pub depth: Vec<f32> = []
@@ -21,6 +22,7 @@ pub fn TileSurface.new(tile_x: u32, tile_y: u32) -> TileSurface {
         tile_x
         tile_y
         worker_slot: 0u32
+        hiz_culled: 0u64
         bin: Vec.with_capacity<u32>(64u64)
         color
         depth
@@ -34,6 +36,7 @@ pub struct SuperTileScheduler {
     pub tiles_y: u32 = 0u32
     pub tiles: Vec<TileSurface> = []
     pub tri_pool: Vec<TriSetup> = []
+    pub setup_chunks: Vec<Vec<TriSetup>> = []
     pub tex: TexBank = TexBank {}
     pub shadow: ShadowMap = ShadowMap {}
 }
@@ -48,15 +51,73 @@ pub fn SuperTileScheduler.new(width: u32, height: u32) -> SuperTileScheduler {
             tiles.push(TileSurface.new(tx, ty))
         }
     }
+    let setup_chunks = Vec.with_capacity<Vec<TriSetup>>(8u64)
+    for _c in 0u64..8u64 {
+        setup_chunks.push(Vec.with_capacity<TriSetup>(16384u64))
+    }
     SuperTileScheduler {
         width
         height
         tiles_x
         tiles_y
         tiles
-        tri_pool: Vec.with_capacity<TriSetup>(16384u64)
+        tri_pool: Vec.with_capacity<TriSetup>(120000u64)
+        setup_chunks
         tex: TexBank.new()
         shadow: ShadowMap.new(DEFAULT_SHADOW_SIZE)
+    }
+}
+
+// Parallel triangle setup across 8 pre-allocated chunk pools (deterministic concatenation!).
+priv fn setup_triangles_parallel(
+    mut s: SuperTileScheduler,
+    verts: [Vertex],
+    indices: [u32],
+    vp: Mat4,
+    model: Mat4,
+) needs { std.tasks.Tasks } {
+    let tri_count = indices.len() / 3u64
+    if tri_count < 4096u64 || s.setup_chunks.len() < 8u64 {
+        setup_triangles(verts, indices, vp, model, s.width, s.height, mut s.tri_pool)
+        return
+    }
+    let chunks_n: u64 = 8u64
+    let per = (tri_count + chunks_n - 1u64) / chunks_n
+    let w = s.width
+    let h = s.height
+
+    std.tasks.par_for_chunks_mut(mut s.setup_chunks, 1u64) { ci, mut slice =>
+        let start = ci * per
+        let end = if start + per > tri_count { tri_count } else { start + per }
+        let buf = std.mem.take(mut slice[0u64])
+        if start < end {
+            setup_triangles_range(verts, indices, start, end, vp, model, w, h, mut buf)
+        } else {
+            buf.clear()
+        }
+        slice[0u64] = move buf
+    }
+
+    s.tri_pool.clear()
+    for ci in 0u64..chunks_n {
+        let len = s.setup_chunks[ci].len()
+        for k in 0u64..len {
+            let t = s.setup_chunks[ci][k]
+            s.tri_pool.push(TriSetup {
+                x0: t.x0, y0: t.y0, z0: t.z0, inv_w0: t.inv_w0
+                z1: t.z1, inv_w1: t.inv_w1, z2: t.z2, inv_w2: t.inv_w2
+                e0_dx: t.e0_dx, e0_dy: t.e0_dy, e0_c: t.e0_c
+                e1_dx: t.e1_dx, e1_dy: t.e1_dy, e1_c: t.e1_c
+                e2_dx: t.e2_dx, e2_dy: t.e2_dy, e2_c: t.e2_c
+                inv_area: t.inv_area
+                min_x: t.min_x, max_x: t.max_x, min_y: t.min_y, max_y: t.max_y
+                n0: t.n0, n1: t.n1, n2: t.n2
+                wp0: t.wp0, wp1: t.wp1, wp2: t.wp2
+                c0: t.c0, c1: t.c1, c2: t.c2
+                uv0: t.uv0, uv1: t.uv1, uv2: t.uv2
+                material: t.material
+            })
+        }
     }
 }
 
@@ -175,8 +236,9 @@ priv fn shade_single_tile(
     let bin_buf = std.mem.take(mut tile.bin)
 
     clear_tile_background(mut color_buf, mut depth_buf, tx, ty, params, wid, bin_len)
+    let culled: u64 = 0u64
     if bin_len > 0u32 {
-        rasterize_tile_simd(
+        culled = rasterize_tile_simd(
             tris_view,
             bin_buf.view_of(),
             tx,
@@ -200,6 +262,7 @@ priv fn shade_single_tile(
             light_vp,
         )
     }
+    tile.hiz_culled = culled
 
     tile.color = move color_buf
     tile.depth = move depth_buf
@@ -224,7 +287,7 @@ pub fn SuperTileScheduler.render_frame(
         render_shadow_map(verts, indices, model, params.key_light, mut s.shadow)
     }
 
-    setup_triangles(verts, indices, mvp, model, s.width, s.height, mut s.tri_pool)
+    setup_triangles_parallel(mut s, verts, indices, mvp, model)
     let active_tiles = bin_triangles(mut s)
     let total_tiles = s.tiles.len().to_u32()
 
@@ -276,6 +339,8 @@ pub fn SuperTileScheduler.render_frame(
     }
 
     blit_tiles_to_fb_parallel(s.tiles.view_of(), s.tiles_x, s.width, s.height, mut fb)
+    let hiz_total: u64 = 0u64
+    for i in 0..s.tiles.len() { hiz_total = hiz_total + s.tiles[i].hiz_culled }
     let dt = std.perf.now_ns() - t0
     let allocs_delta = std.perf.heap_allocs() - allocs0
 
@@ -289,6 +354,7 @@ pub fn SuperTileScheduler.render_frame(
         worker_threads: w_cnt
         render_ns: dt
         hot_allocs: allocs_delta
+        hiz_culled: hiz_total
     }
 }
 
@@ -350,6 +416,8 @@ pub fn SuperTileScheduler.render_frame_single_threaded(
     }
 
     blit_tiles_to_fb(s.tiles.view_of(), s.width, s.height, mut fb)
+    let hiz_total: u64 = 0u64
+    for i in 0..s.tiles.len() { hiz_total = hiz_total + s.tiles[i].hiz_culled }
     let dt = std.perf.now_ns() - t0
     FrameStats {
         width: s.width
@@ -361,6 +429,7 @@ pub fn SuperTileScheduler.render_frame_single_threaded(
         worker_threads: 1u32
         render_ns: dt
         hot_allocs: 0u64
+        hiz_culled: hiz_total
     }
 }
 
