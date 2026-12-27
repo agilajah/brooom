@@ -36,7 +36,9 @@ build: target
 	$(BLOOD) build --release -o target/brooom
 
 shader: target
+	glslangValidator -V shaders/reactor.vert -o target/reactor.vert.spv
 	glslangValidator -V shaders/reactor.frag -o target/reactor.frag.spv
+	spirv-val target/reactor.vert.spv
 	spirv-val target/reactor.frag.spv
 
 icd: target

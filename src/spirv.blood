@@ -1,9 +1,9 @@
 namespace brooom
 
-// Real Khronos SPIR-V binary decoder, validator & fuel-guarded fragment VM.
-// Supports both hand-assembled SPIR-V AND real `glslangValidator -V` GLSL 450 binaries
-// (OpDecorate Location, OpVariable Input/Output/Function, OpLoad, OpStore,
-// OpAccessChain, OpVectorShuffle, OpCompositeConstruct/Extract, OpSelect, GLSL.std.450).
+// Real Khronos SPIR-V binary decoder, validator & fuel-guarded 4-wide SIMD VM.
+// Supports both hand-assembled SPIR-V AND real `glslangValidator -V` GLSL 450 vertex+fragment binaries
+// (OpDecorate Location, OpVariable Input/Output/PushConstant/Function, OpAccessChain component/member,
+//  OpLoad/OpStore, OpBranch/OpBranchConditional/OpPhi, OpImageSampleImplicitLod, GLSL.std.450).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203u32
 pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300u32
 pub const SPIRV_MAX_ID_BOUND: u32 = 4096u32
@@ -17,8 +17,13 @@ pub const OP_MEMORY_MODEL: u16 = 14u16
 pub const OP_ENTRY_POINT: u16 = 15u16
 pub const OP_CAPABILITY: u16 = 17u16
 pub const OP_TYPE_VOID: u16 = 19u16
+pub const OP_TYPE_BOOL: u16 = 20u16
+pub const OP_TYPE_INT: u16 = 21u16
 pub const OP_TYPE_FLOAT: u16 = 22u16
 pub const OP_TYPE_VECTOR: u16 = 23u16
+pub const OP_TYPE_MATRIX: u16 = 24u16
+pub const OP_TYPE_STRUCT: u16 = 30u16
+pub const OP_TYPE_POINTER: u16 = 32u16
 pub const OP_TYPE_FUNCTION: u16 = 33u16
 pub const OP_CONSTANT: u16 = 43u16
 pub const OP_CONSTANT_COMPOSITE: u16 = 44u16
@@ -29,9 +34,13 @@ pub const OP_LOAD: u16 = 61u16
 pub const OP_STORE: u16 = 62u16
 pub const OP_ACCESS_CHAIN: u16 = 65u16
 pub const OP_DECORATE: u16 = 71u16
+pub const OP_MEMBER_DECORATE: u16 = 72u16
 pub const OP_VECTOR_SHUFFLE: u16 = 79u16
 pub const OP_COMPOSITE_CONSTRUCT: u16 = 80u16
 pub const OP_COMPOSITE_EXTRACT: u16 = 81u16
+pub const OP_COMPOSITE_INSERT: u16 = 82u16
+pub const OP_SAMPLED_IMAGE: u16 = 86u16
+pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87u16
 pub const OP_FNEGATE: u16 = 127u16
 pub const OP_FADD: u16 = 129u16
 pub const OP_FSUB: u16 = 131u16
@@ -39,19 +48,35 @@ pub const OP_FMUL: u16 = 133u16
 pub const OP_FDIV: u16 = 136u16
 pub const OP_VECTOR_TIMES_SCALAR: u16 = 142u16
 pub const OP_DOT: u16 = 148u16
+pub const OP_LOGICAL_OR: u16 = 166u16
+pub const OP_LOGICAL_AND: u16 = 167u16
+pub const OP_LOGICAL_NOT: u16 = 168u16
 pub const OP_SELECT: u16 = 169u16
+pub const OP_FORD_EQUAL: u16 = 180u16
+pub const OP_FORD_NOT_EQUAL: u16 = 182u16
 pub const OP_FORD_LESS_THAN: u16 = 184u16
 pub const OP_FORD_GREATER_THAN: u16 = 186u16
+pub const OP_FORD_LESS_THAN_EQUAL: u16 = 188u16
+pub const OP_FORD_GREATER_THAN_EQUAL: u16 = 190u16
+pub const OP_PHI: u16 = 245u16
+pub const OP_LOOP_MERGE: u16 = 246u16
+pub const OP_SELECTION_MERGE: u16 = 247u16
 pub const OP_LABEL: u16 = 248u16
+pub const OP_BRANCH: u16 = 249u16
+pub const OP_BRANCH_CONDITIONAL: u16 = 250u16
 pub const OP_RETURN: u16 = 253u16
 
 // Storage classes & decorations
 pub const SC_INPUT: u32 = 1u32
 pub const SC_OUTPUT: u32 = 3u32
 pub const SC_FUNCTION: u32 = 7u32
+pub const SC_PUSH_CONSTANT: u32 = 9u32
+pub const DEC_BUILTIN: u32 = 11u32
 pub const DEC_LOCATION: u32 = 30u32
+pub const BUILTIN_POSITION: u32 = 0u32
 
-// Execution model & memory model constants
+// Execution models & memory model constants
+pub const EXEC_MODEL_VERTEX: u32 = 0u32
 pub const EXEC_MODEL_FRAGMENT: u32 = 4u32
 pub const CAP_SHADER: u32 = 1u32
 pub const ADDR_MODEL_LOGICAL: u32 = 0u32
@@ -59,12 +84,23 @@ pub const MEM_MODEL_GLSL450: u32 = 1u32
 
 // GLSL.std.450 extended instruction IDs
 pub const GLSL_FABS: u32 = 4u32
+pub const GLSL_FLOOR: u32 = 8u32
+pub const GLSL_FRACT: u32 = 10u32
+pub const GLSL_SIN: u32 = 13u32
+pub const GLSL_COS: u32 = 14u32
 pub const GLSL_POW: u32 = 26u32
+pub const GLSL_EXP: u32 = 27u32
 pub const GLSL_SQRT: u32 = 31u32
+pub const GLSL_INVERSE_SQRT: u32 = 32u32
 pub const GLSL_FMIN: u32 = 37u32
 pub const GLSL_FMAX: u32 = 40u32
 pub const GLSL_FCLAMP: u32 = 43u32
 pub const GLSL_FMIX: u32 = 46u32
+pub const GLSL_STEP: u32 = 48u32
+pub const GLSL_SMOOTHSTEP: u32 = 49u32
+pub const GLSL_LENGTH: u32 = 66u32
+pub const GLSL_DISTANCE: u32 = 67u32
+pub const GLSL_CROSS: u32 = 68u32
 pub const GLSL_NORMALIZE: u32 = 69u32
 pub const GLSL_REFLECT: u32 = 71u32
 
@@ -106,17 +142,60 @@ pub struct SpirvModule {
     pub bound: u32 = 0u32
     pub insts: Vec<SpirvInst> = []
     pub constants: Vec<Vec4> = []
+    pub int_consts: Vec<i32> = []
+    pub label_pc: Vec<u32> = []
     pub has_capability_shader: bool = false
     pub has_entry_fragment: bool = false
+    pub has_entry_vertex: bool = false
+    pub has_branch: bool = false
     pub word_len: u32 = 0u32
     pub exec_start: u32 = 0u32
     // Bound IO variable IDs discovered from OpDecorate(Location) + OpVariable
+    pub in_pos_id: u32 = 0u32
     pub in_normal_id: u32 = REG_IN_NORMAL
     pub in_view_id: u32 = REG_IN_VIEW
     pub in_color_id: u32 = REG_IN_COLOR
     pub in_light_id: u32 = REG_IN_LIGHT_DIR
+    pub in_uv_id: u32 = REG_IN_UV
+    pub out_pos_id: u32 = 0u32
+    pub out_normal_id: u32 = 0u32
+    pub out_view_id: u32 = 0u32
     pub out_color_id: u32 = REG_OUT_COLOR
+    pub out_light_id: u32 = 0u32
+    pub out_uv_id: u32 = 0u32
+    pub pc_var_id: u32 = 0u32
     pub uses_io_vars: bool = false
+}
+
+// 96-byte push constant block matching shaders/reactor.vert (6 x vec4)
+pub struct PushConstants {
+    pub mvp_c0: Vec4 = Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    pub mvp_c1: Vec4 = Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    pub mvp_c2: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+    pub mvp_c3: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub light_dir: Vec4 = Vec4 { x: 0.58, y: 0.72, z: 0.39, w: 0.0 }
+    pub params: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub fn PushConstants.from_mat4(mvp: Mat4, light_dir: Vec3, time_s: f32) -> PushConstants {
+    PushConstants {
+        mvp_c0: Vec4.new(mvp.m0, mvp.m1, mvp.m2, mvp.m3)
+        mvp_c1: Vec4.new(mvp.m4, mvp.m5, mvp.m6, mvp.m7)
+        mvp_c2: Vec4.new(mvp.m8, mvp.m9, mvp.m10, mvp.m11)
+        mvp_c3: Vec4.new(mvp.m12, mvp.m13, mvp.m14, mvp.m15)
+        light_dir: Vec4.new(light_dir.x, light_dir.y, light_dir.z, 0.0)
+        params: Vec4.new(time_s, 0.0, 0.0, 1.0)
+    }
+}
+
+@derive(Copy)
+pub struct VertOut {
+    pub clip: Vec4 = Vec4 {}
+    pub normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub view_dir: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub light_dir: Vec3 = Vec3 { x: 0.58, y: 0.72, z: 0.39 }
+    pub uv: Vec2 = Vec2 {}
 }
 
 @derive(Copy)
@@ -130,16 +209,52 @@ pub struct ShaderInput {
 
 pub struct SpirvVm {
     pub regs: Vec<Vec4> = []
+    pub ptr_base: Vec<u32> = []
+    pub ptr_comp: Vec<i32> = [] // -1 = whole vector, 0..3 = component, 10..15 = push constant slot
     pub steps_last: u32 = 0u32
     pub max_steps: u32 = SPIRV_DEFAULT_FUEL
 }
 
 pub fn SpirvVm.new(bound: u32, max_steps: u32) -> SpirvVm {
-    let regs = Vec.with_capacity<Vec4>(bound.to_u64())
-    for _i in 0..bound {
+    let cap = bound.to_u64()
+    let regs = Vec.with_capacity<Vec4>(cap)
+    let ptr_base = Vec.with_capacity<u32>(cap)
+    let ptr_comp = Vec.with_capacity<i32>(cap)
+    for _i in 0u64..cap {
         regs.push(Vec4 {})
+        ptr_base.push(0u32)
+        ptr_comp.push(-1i32)
     }
-    SpirvVm { regs, max_steps }
+    SpirvVm { regs, ptr_base, ptr_comp, max_steps }
+}
+
+// 4-wide SIMD SPIR-V fragment VM: executes straight-line / OpSelect shaders on 4 pixels simultaneously!
+pub struct SpirvVm4 {
+    pub rx: Vec<simd<f32, 4>> = []
+    pub ry: Vec<simd<f32, 4>> = []
+    pub rz: Vec<simd<f32, 4>> = []
+    pub rw: Vec<simd<f32, 4>> = []
+    pub ptr_base: Vec<u32> = []
+    pub ptr_comp: Vec<i32> = []
+    pub steps_last: u32 = 0u32
+    pub max_steps: u32 = SPIRV_DEFAULT_FUEL
+}
+
+pub fn SpirvVm4.new(bound: u32, max_steps: u32) -> SpirvVm4 {
+    let cap = bound.to_u64()
+    let z4 = std.simd.f32x4.splat(0.0)
+    let rx = Vec.with_capacity<simd<f32, 4>>(cap)
+    let ry = Vec.with_capacity<simd<f32, 4>>(cap)
+    let rz = Vec.with_capacity<simd<f32, 4>>(cap)
+    let rw = Vec.with_capacity<simd<f32, 4>>(cap)
+    let ptr_base = Vec.with_capacity<u32>(cap)
+    let ptr_comp = Vec.with_capacity<i32>(cap)
+    for _i in 0u64..cap {
+        rx.push(z4); ry.push(z4); rz.push(z4); rw.push(z4)
+        ptr_base.push(0u32)
+        ptr_comp.push(-1i32)
+    }
+    SpirvVm4 { rx, ry, rz, rw, ptr_base, ptr_comp, max_steps }
 }
 
 pub fn decode_spv_bytes(bytes: [u8]) -> Result<SpirvModule, SpirvError> {
@@ -174,23 +289,40 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
         return .Err(.BadIdBound { bound })
     }
 
-    let constants = Vec.with_capacity<Vec4>(bound.to_u64())
-    let loc_of = Vec.with_capacity<i32>(bound.to_u64())
-    for _i in 0..bound {
+    let bu = bound.to_u64()
+    let constants = Vec.with_capacity<Vec4>(bu)
+    let int_consts = Vec.with_capacity<i32>(bu)
+    let is_int_type = Vec.with_capacity<bool>(bu)
+    let loc_of = Vec.with_capacity<i32>(bu)
+    let label_pc = Vec.with_capacity<u32>(bu)
+    for _i in 0u64..bu {
         constants.push(Vec4 {})
+        int_consts.push(-1i32)
+        is_int_type.push(false)
         loc_of.push(-1i32)
+        label_pc.push(0u32)
     }
 
+    let in_pos_id = 0u32
     let in_normal_id = REG_IN_NORMAL
     let in_view_id = REG_IN_VIEW
     let in_color_id = REG_IN_COLOR
     let in_light_id = REG_IN_LIGHT_DIR
+    let in_uv_id = REG_IN_UV
+    let out_pos_id = 0u32
+    let out_normal_id = 0u32
+    let out_view_id = 0u32
     let out_color_id = REG_OUT_COLOR
+    let out_light_id = 0u32
+    let out_uv_id = 0u32
+    let pc_var_id = 0u32
     let uses_io_vars = false
+    let has_entry_frag = false
+    let has_entry_vert = false
+    let has_branch = false
 
     let insts: Vec<SpirvInst> = []
     let has_cap = false
-    let has_entry = false
     let exec_start: u32 = 0u32
     let idx: u64 = 5u64
     let total = words.len()
@@ -212,13 +344,17 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
         if op == OP_CAPABILITY && wc >= 2u16 {
             inst.op0 = words[idx + 1u64]
             if inst.op0 == CAP_SHADER { has_cap = true }
+        } else if op == OP_TYPE_INT && wc >= 4u16 {
+            let rid = words[idx + 1u64]
+            if rid < bound { is_int_type[rid.to_u64()] = true }
         } else if op == OP_MEMORY_MODEL && wc >= 3u16 {
             inst.op0 = words[idx + 1u64]
             inst.op1 = words[idx + 2u64]
         } else if op == OP_ENTRY_POINT && wc >= 3u16 {
             inst.op0 = words[idx + 1u64]
             inst.op1 = words[idx + 2u64]
-            if inst.op0 == EXEC_MODEL_FRAGMENT { has_entry = true }
+            if inst.op0 == EXEC_MODEL_FRAGMENT { has_entry_frag = true }
+            if inst.op0 == EXEC_MODEL_VERTEX { has_entry_vert = true }
         } else if op == OP_DECORATE && wc >= 4u16 {
             let target = words[idx + 1u64]
             let dec = words[idx + 2u64]
@@ -230,18 +366,47 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             let sc = words[idx + 3u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             let loc = loc_of[rid.to_u64()]
-            if sc == SC_INPUT && loc >= 0i32 {
+            if sc == SC_PUSH_CONSTANT {
+                pc_var_id = rid
+            } else if sc == SC_INPUT && loc >= 0i32 {
                 uses_io_vars = true
-                match loc {
-                    0i32 => { in_normal_id = rid }
-                    1i32 => { in_view_id = rid }
-                    2i32 => { in_color_id = rid }
-                    3i32 => { in_light_id = rid }
-                    _ => {}
+                if has_entry_vert {
+                    match loc {
+                        0i32 => { in_pos_id = rid }
+                        1i32 => { in_normal_id = rid }
+                        2i32 => { in_color_id = rid }
+                        3i32 => { in_uv_id = rid }
+                        _ => {}
+                    }
+                } else {
+                    match loc {
+                        0i32 => { in_normal_id = rid }
+                        1i32 => { in_view_id = rid }
+                        2i32 => { in_color_id = rid }
+                        3i32 => { in_light_id = rid }
+                        4i32 => { in_uv_id = rid }
+                        _ => {}
+                    }
                 }
-            } else if sc == SC_OUTPUT && loc == 0i32 {
-                uses_io_vars = true
-                out_color_id = rid
+            } else if sc == SC_OUTPUT {
+                if loc >= 0i32 {
+                    uses_io_vars = true
+                    if has_entry_vert {
+                        match loc {
+                            0i32 => { out_normal_id = rid }
+                            1i32 => { out_view_id = rid }
+                            2i32 => { out_color_id = rid }
+                            3i32 => { out_light_id = rid }
+                            4i32 => { out_uv_id = rid }
+                            _ => {}
+                        }
+                    } else if loc == 0i32 {
+                        out_color_id = rid
+                    }
+                } else if has_entry_vert && out_pos_id == 0u32 {
+                    // gl_PerVertex output block
+                    out_pos_id = rid
+                }
             }
             inst.result_id = rid
             inst.op0 = sc
@@ -249,32 +414,40 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
-            inst.op0 = words[idx + 3u64] // pointer id
+            inst.op0 = words[idx + 3u64]
         } else if op == OP_STORE && wc >= 3u16 {
-            inst.op0 = words[idx + 1u64] // pointer id
-            inst.op1 = words[idx + 2u64] // value id
+            inst.op0 = words[idx + 1u64]
+            inst.op1 = words[idx + 2u64]
         } else if op == OP_ACCESS_CHAIN && wc >= 4u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
-            inst.op0 = words[idx + 3u64]
+            inst.op0 = words[idx + 3u64] // base pointer
+            inst.op1 = if wc >= 5u16 { words[idx + 4u64] } else { 0u32 } // first index id
+            inst.extra_count = if wc >= 5u16 { 1u8 } else { 0u8 }
         } else if op == OP_VECTOR_SHUFFLE && wc >= 7u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
-            inst.op0 = words[idx + 3u64] // v1
-            inst.op1 = words[idx + 4u64] // v2
-            inst.op2 = words[idx + 5u64] // c0
-            inst.op3 = words[idx + 6u64] // c1
-            inst.op4 = if wc >= 8u16 { words[idx + 7u64] } else { 0u32 } // c2
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+            inst.op2 = words[idx + 5u64]
+            inst.op3 = words[idx + 6u64]
+            inst.op4 = if wc >= 8u16 { words[idx + 7u64] } else { 0u32 }
             inst.extra_count = (wc - 5u16).to_u8()
         } else if op == OP_CONSTANT && wc >= 4u16 {
+            let ty_id = words[idx + 1u64]
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
-            let val = std.f32.from_bits(words[idx + 3u64])
-            constants[rid.to_u64()] = Vec4 { x: val, y: val, z: val, w: val }
+            let raw = words[idx + 3u64]
+            if ty_id < bound && is_int_type[ty_id.to_u64()] {
+                int_consts[rid.to_u64()] = raw.to_i32()
+            } else {
+                let val = std.f32.from_bits(raw)
+                constants[rid.to_u64()] = Vec4 { x: val, y: val, z: val, w: val }
+            }
             inst.result_id = rid
-            inst.op0 = words[idx + 3u64]
+            inst.op0 = raw
         } else if op == OP_CONSTANT_COMPOSITE && wc >= 5u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
@@ -291,6 +464,33 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             inst.result_id = rid
         } else if op == OP_FUNCTION {
             exec_start = insts.len().to_u32() + 1u32
+        } else if op == OP_LABEL && wc >= 2u16 {
+            let lid = words[idx + 1u64]
+            if lid < bound {
+                label_pc[lid.to_u64()] = insts.len().to_u32()
+            }
+            inst.result_id = lid
+        } else if op == OP_BRANCH && wc >= 2u16 {
+            has_branch = true
+            inst.op0 = words[idx + 1u64] // target label id
+        } else if op == OP_BRANCH_CONDITIONAL && wc >= 4u16 {
+            has_branch = true
+            inst.op0 = words[idx + 1u64] // cond id
+            inst.op1 = words[idx + 2u64] // true label id
+            inst.op2 = words[idx + 3u64] // false label id
+        } else if op == OP_PHI && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // val0
+            inst.op1 = words[idx + 4u64] // parent0
+            if wc >= 7u16 {
+                inst.op2 = words[idx + 5u64] // val1
+                inst.op3 = words[idx + 6u64] // parent1
+                inst.extra_count = 2u8
+            } else {
+                inst.extra_count = 1u8
+            }
         } else if op == OP_EXT_INST && wc >= 6u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
@@ -301,14 +501,30 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             if wc >= 7u16 { inst.op3 = words[idx + 6u64] }
             if wc >= 8u16 { inst.op4 = words[idx + 7u64] }
             inst.extra_count = (wc - 5u16).to_u8()
-        } else if op == OP_FNEGATE && wc >= 4u16 {
+        } else if op == OP_FNEGATE || op == OP_LOGICAL_NOT {
+            if wc >= 4u16 {
+                let rid = words[idx + 2u64]
+                if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+                inst.result_id = rid
+                inst.op0 = words[idx + 3u64]
+            }
+        } else if op == OP_SAMPLED_IMAGE && wc >= 5u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
             inst.op0 = words[idx + 3u64]
+        } else if op == OP_IMAGE_SAMPLE_IMPLICIT_LOD && wc >= 5u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // sampled image id
+            inst.op1 = words[idx + 4u64] // uv id
         } else if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV ||
                    op == OP_VECTOR_TIMES_SCALAR || op == OP_DOT ||
-                   op == OP_FORD_LESS_THAN || op == OP_FORD_GREATER_THAN) && wc >= 5u16 {
+                   op == OP_LOGICAL_AND || op == OP_LOGICAL_OR ||
+                   op == OP_FORD_EQUAL || op == OP_FORD_NOT_EQUAL ||
+                   op == OP_FORD_LESS_THAN || op == OP_FORD_GREATER_THAN ||
+                   op == OP_FORD_LESS_THAN_EQUAL || op == OP_FORD_GREATER_THAN_EQUAL) && wc >= 5u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
@@ -318,15 +534,22 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
-            inst.op0 = words[idx + 3u64] // cond
-            inst.op1 = words[idx + 4u64] // true val
-            inst.op2 = words[idx + 5u64] // false val
+            inst.op0 = words[idx + 3u64]
+            inst.op1 = words[idx + 4u64]
+            inst.op2 = words[idx + 5u64]
         } else if op == OP_COMPOSITE_EXTRACT && wc >= 5u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
             inst.result_id = rid
             inst.op0 = words[idx + 3u64]
             inst.op1 = words[idx + 4u64]
+        } else if op == OP_COMPOSITE_INSERT && wc >= 6u16 {
+            let rid = words[idx + 2u64]
+            if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
+            inst.result_id = rid
+            inst.op0 = words[idx + 3u64] // obj
+            inst.op1 = words[idx + 4u64] // composite
+            inst.op2 = words[idx + 5u64] // index
         } else if op == OP_COMPOSITE_CONSTRUCT && wc >= 5u16 {
             let rid = words[idx + 2u64]
             if rid >= bound { return .Err(.IdOutOfRange { id: rid, bound }) }
@@ -335,11 +558,9 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
             inst.op1 = words[idx + 4u64]
             if wc >= 6u16 { inst.op2 = words[idx + 5u64] }
             if wc >= 7u16 {
-                // Handle glslang's `vec4(vec3_rgb, 1.0)` 2-operand form OR 4-scalar form
                 inst.op3 = words[idx + 6u64]
                 inst.extra_count = 4u8
             } else if wc == 5u16 {
-                // 2-operand CompositeConstruct (e.g. OpCompositeConstruct %vec4 %vec3 %float_1)
                 inst.extra_count = 2u8
             } else {
                 inst.extra_count = 3u8
@@ -356,15 +577,27 @@ pub fn SpirvModule.decode_and_validate(words: [u32]) -> Result<SpirvModule, Spir
         bound
         insts
         constants
+        int_consts
+        label_pc
         has_capability_shader: has_cap
-        has_entry_fragment: has_entry
+        has_entry_fragment: has_entry_frag
+        has_entry_vertex: has_entry_vert
+        has_branch
         word_len: total.to_u32()
         exec_start
+        in_pos_id
         in_normal_id
         in_view_id
         in_color_id
         in_light_id
+        in_uv_id
+        out_pos_id
+        out_normal_id
+        out_view_id
         out_color_id
+        out_light_id
+        out_uv_id
+        pc_var_id
         uses_io_vars
     })
 }
@@ -373,11 +606,12 @@ pub fn SpirvModule.disassemble_summary(m: SpirvModule) -> str {
     let major = (m.version >> 16u32) & 0xFFu32
     let minor = (m.version >> 8u32) & 0xFFu32
     let shader_tag = if m.has_capability_shader { "Shader" } else { "Unknown" }
-    let entry_tag = if m.has_entry_fragment { "Fragment" } else { "None" }
+    let entry_tag = if m.has_entry_vertex { "Vertex" } else if m.has_entry_fragment { "Fragment" } else { "None" }
     let io_tag = if m.uses_io_vars { "OpDecorate+OpVar" } else { "DirectABI" }
     "SPIR-V ${major}.${minor} | words=${m.word_len} | bound=${m.bound} | insts=${m.insts.len()} | cap=${shader_tag} | entry=${entry_tag} | io=${io_tag}"
 }
 
+@inline
 priv fn pick_lane(v: Vec4, idx: u32) -> f32 {
     match idx {
         0u32 => v.x
@@ -387,27 +621,30 @@ priv fn pick_lane(v: Vec4, idx: u32) -> f32 {
     }
 }
 
-// Execute decoded SPIR-V instructions against a fragment input with zero heap allocations.
-pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput) -> Result<Vec4, SpirvError> {
-    let n_regs = vm.regs.len()
-    let c_len = m.constants.len()
-    let init_len = if n_regs < c_len { n_regs } else { c_len }
-    for i in 0..init_len {
-        vm.regs[i] = m.constants[i]
+@inline
+priv fn push_slot_vec4(pc: PushConstants, slot: i32) -> Vec4 {
+    match slot {
+        0i32 => pc.mvp_c0
+        1i32 => pc.mvp_c1
+        2i32 => pc.mvp_c2
+        3i32 => pc.mvp_c3
+        4i32 => pc.light_dir
+        _ => pc.params
     }
+}
 
-    // Bind input variables (either real OpDecorate Location IDs from glslangValidator or direct ABI IDs)
-    vm.regs[m.in_normal_id.to_u64()] = Vec4.new(input.normal.x, input.normal.y, input.normal.z, 0.0)
-    vm.regs[m.in_view_id.to_u64()] = Vec4.new(input.view_dir.x, input.view_dir.y, input.view_dir.z, 0.0)
-    vm.regs[m.in_color_id.to_u64()] = Vec4.new(input.color.x, input.color.y, input.color.z, 1.0)
-    vm.regs[m.in_light_id.to_u64()] = Vec4.new(input.light_dir.x, input.light_dir.y, input.light_dir.z, 0.0)
-    if REG_IN_UV.to_u64() < n_regs && !m.uses_io_vars {
-        vm.regs[REG_IN_UV.to_u64()] = Vec4.new(input.uv.x, input.uv.y, 0.0, 0.0)
-    }
-
+priv fn exec_vm_scalar_core(
+    mut vm: SpirvVm,
+    m: SpirvModule,
+    pc_data: PushConstants,
+    tex_pix: [u32],
+    tex_size: u32,
+) -> Result<u32, SpirvError> {
     let pc: u64 = m.exec_start.to_u64()
     let end_pc = m.insts.len()
     let steps: u32 = 0u32
+    let cur_label: u32 = 0u32
+    let prev_label: u32 = 0u32
 
     while pc < end_pc {
         if steps >= vm.max_steps {
@@ -420,14 +657,86 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
         let op = inst.opcode
         if op == OP_RETURN || op == OP_FUNCTION_END {
             break
-        } else if op == OP_LABEL || op == OP_VARIABLE {
-            // NOP at runtime (registers already allocated in flat register file)
-        } else if op == OP_LOAD {
-            vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
-        } else if op == OP_STORE {
-            vm.regs[inst.op0.to_u64()] = vm.regs[inst.op1.to_u64()]
+        } else if op == OP_VARIABLE || op == OP_LOOP_MERGE || op == OP_SELECTION_MERGE || op == OP_SAMPLED_IMAGE {
+            // NOP at runtime
+        } else if op == OP_LABEL {
+            cur_label = inst.result_id
+        } else if op == OP_BRANCH {
+            prev_label = cur_label
+            let target = inst.op0
+            if target < m.bound {
+                pc = m.label_pc[target.to_u64()].to_u64()
+                continue
+            }
+        } else if op == OP_BRANCH_CONDITIONAL {
+            prev_label = cur_label
+            let cond = vm.regs[inst.op0.to_u64()].x != 0.0
+            let target = if cond { inst.op1 } else { inst.op2 }
+            if target < m.bound {
+                pc = m.label_pc[target.to_u64()].to_u64()
+                continue
+            }
+        } else if op == OP_PHI {
+            if inst.op1 == prev_label {
+                vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
+            } else if inst.extra_count >= 2u8 && inst.op3 == prev_label {
+                vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op2.to_u64()]
+            } else {
+                vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
+            }
         } else if op == OP_ACCESS_CHAIN {
-            vm.regs[inst.result_id.to_u64()] = vm.regs[inst.op0.to_u64()]
+            let rid = inst.result_id.to_u64()
+            let base = inst.op0
+            let c_idx = if inst.extra_count > 0u8 && inst.op1 < m.bound { m.int_consts[inst.op1.to_u64()] } else { -1i32 }
+            if m.pc_var_id > 0u32 && base == m.pc_var_id && c_idx >= 0i32 {
+                vm.regs[rid] = push_slot_vec4(pc_data, c_idx)
+                vm.ptr_base[rid] = 0u32
+                vm.ptr_comp[rid] = -1i32
+            } else if m.out_pos_id > 0u32 && base == m.out_pos_id {
+                // gl_PerVertex.gl_Position -> store directly into out_pos_id
+                vm.ptr_base[rid] = base
+                vm.ptr_comp[rid] = -1i32
+            } else if c_idx >= 0i32 && c_idx <= 3i32 {
+                vm.ptr_base[rid] = base
+                vm.ptr_comp[rid] = c_idx
+            } else {
+                vm.regs[rid] = vm.regs[base.to_u64()]
+                vm.ptr_base[rid] = base
+                vm.ptr_comp[rid] = -1i32
+            }
+        } else if op == OP_LOAD {
+            let rid = inst.result_id.to_u64()
+            let src_u = inst.op0.to_u64()
+            let comp = vm.ptr_comp[src_u]
+            if comp >= 0i32 && comp <= 3i32 {
+                let v = pick_lane(vm.regs[vm.ptr_base[src_u].to_u64()], comp.to_u32())
+                vm.regs[rid] = Vec4.new(v, v, v, v)
+            } else {
+                vm.regs[rid] = vm.regs[src_u]
+            }
+            vm.ptr_comp[rid] = -1i32
+        } else if op == OP_STORE {
+            let dst_u = inst.op0.to_u64()
+            let val = vm.regs[inst.op1.to_u64()]
+            let comp = vm.ptr_comp[dst_u]
+            if comp >= 0i32 && comp <= 3i32 {
+                let bu = vm.ptr_base[dst_u].to_u64()
+                let cur = vm.regs[bu]
+                match comp {
+                    0i32 => { vm.regs[bu] = Vec4.new(val.x, cur.y, cur.z, cur.w) }
+                    1i32 => { vm.regs[bu] = Vec4.new(cur.x, val.x, cur.z, cur.w) }
+                    2i32 => { vm.regs[bu] = Vec4.new(cur.x, cur.y, val.x, cur.w) }
+                    _ => { vm.regs[bu] = Vec4.new(cur.x, cur.y, cur.z, val.x) }
+                }
+            } else if vm.ptr_base[dst_u] > 0u32 && m.out_pos_id > 0u32 && vm.ptr_base[dst_u] == m.out_pos_id {
+                vm.regs[m.out_pos_id.to_u64()] = val
+            } else {
+                vm.regs[dst_u] = val
+            }
+        } else if op == OP_IMAGE_SAMPLE_IMPLICIT_LOD {
+            let uv = vm.regs[inst.op1.to_u64()]
+            let s = sample_tex_bilinear_rgba(tex_pix, tex_size, uv.x, uv.y)
+            vm.regs[inst.result_id.to_u64()] = s
         } else if op == OP_FADD {
             let a = vm.regs[inst.op0.to_u64()]
             let b = vm.regs[inst.op1.to_u64()]
@@ -451,6 +760,15 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
         } else if op == OP_FNEGATE {
             let a = vm.regs[inst.op0.to_u64()]
             vm.regs[inst.result_id.to_u64()] = Vec4.new(-a.x, -a.y, -a.z, -a.w)
+        } else if op == OP_LOGICAL_NOT {
+            let r = if vm.regs[inst.op0.to_u64()].x == 0.0 { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_LOGICAL_AND {
+            let r = if vm.regs[inst.op0.to_u64()].x != 0.0 && vm.regs[inst.op1.to_u64()].x != 0.0 { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_LOGICAL_OR {
+            let r = if vm.regs[inst.op0.to_u64()].x != 0.0 || vm.regs[inst.op1.to_u64()].x != 0.0 { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
         } else if op == OP_VECTOR_TIMES_SCALAR {
             let v = vm.regs[inst.op0.to_u64()]
             let s = vm.regs[inst.op1.to_u64()].x
@@ -460,27 +778,41 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
             let b = vm.regs[inst.op1.to_u64()]
             let d = a.x * b.x + a.y * b.y + a.z * b.z
             vm.regs[inst.result_id.to_u64()] = Vec4.new(d, d, d, d)
+        } else if op == OP_FORD_EQUAL {
+            let r = if vm.regs[inst.op0.to_u64()].x == vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_FORD_NOT_EQUAL {
+            let r = if vm.regs[inst.op0.to_u64()].x != vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
         } else if op == OP_FORD_LESS_THAN {
-            let a = vm.regs[inst.op0.to_u64()]
-            let b = vm.regs[inst.op1.to_u64()]
-            let r = if a.x < b.x { 1.0 } else { 0.0 }
+            let r = if vm.regs[inst.op0.to_u64()].x < vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
             vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
         } else if op == OP_FORD_GREATER_THAN {
-            let a = vm.regs[inst.op0.to_u64()]
-            let b = vm.regs[inst.op1.to_u64()]
-            let r = if a.x > b.x { 1.0 } else { 0.0 }
+            let r = if vm.regs[inst.op0.to_u64()].x > vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_FORD_LESS_THAN_EQUAL {
+            let r = if vm.regs[inst.op0.to_u64()].x <= vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
+            vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+        } else if op == OP_FORD_GREATER_THAN_EQUAL {
+            let r = if vm.regs[inst.op0.to_u64()].x >= vm.regs[inst.op1.to_u64()].x { 1.0 } else { 0.0 }
             vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
         } else if op == OP_SELECT {
             let c = vm.regs[inst.op0.to_u64()].x
-            let tv = vm.regs[inst.op1.to_u64()]
-            let fv = vm.regs[inst.op2.to_u64()]
-            vm.regs[inst.result_id.to_u64()] = if c != 0.0 { tv } else { fv }
+            vm.regs[inst.result_id.to_u64()] = if c != 0.0 { vm.regs[inst.op1.to_u64()] } else { vm.regs[inst.op2.to_u64()] }
         } else if op == OP_COMPOSITE_EXTRACT {
             let comp = pick_lane(vm.regs[inst.op0.to_u64()], inst.op1)
             vm.regs[inst.result_id.to_u64()] = Vec4.new(comp, comp, comp, comp)
+        } else if op == OP_COMPOSITE_INSERT {
+            let val = vm.regs[inst.op0.to_u64()].x
+            let cur = vm.regs[inst.op1.to_u64()]
+            vm.regs[inst.result_id.to_u64()] = match inst.op2 {
+                0u32 => Vec4.new(val, cur.y, cur.z, cur.w)
+                1u32 => Vec4.new(cur.x, val, cur.z, cur.w)
+                2u32 => Vec4.new(cur.x, cur.y, val, cur.w)
+                _ => Vec4.new(cur.x, cur.y, cur.z, val)
+            }
         } else if op == OP_COMPOSITE_CONSTRUCT {
             if inst.extra_count == 2u8 {
-                // `vec4(vec3_val, w)` emitted by glslangValidator!
                 let rgb = vm.regs[inst.op0.to_u64()]
                 let w = vm.regs[inst.op1.to_u64()].x
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(rgb.x, rgb.y, rgb.z, w)
@@ -504,15 +836,43 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
             if ext_op == GLSL_NORMALIZE {
                 let n = Vec3.normalize(Vec3.new(a.x, a.y, a.z))
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(n.x, n.y, n.z, 0.0)
+            } else if ext_op == GLSL_LENGTH {
+                let l = Vec3.len(Vec3.new(a.x, a.y, a.z))
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(l, l, l, l)
+            } else if ext_op == GLSL_DISTANCE {
+                let b = vm.regs[inst.op3.to_u64()]
+                let l = Vec3.len(Vec3.sub(Vec3.new(a.x, a.y, a.z), Vec3.new(b.x, b.y, b.z)))
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(l, l, l, l)
+            } else if ext_op == GLSL_CROSS {
+                let b = vm.regs[inst.op3.to_u64()]
+                let c = Vec3.cross(Vec3.new(a.x, a.y, a.z), Vec3.new(b.x, b.y, b.z))
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(c.x, c.y, c.z, 0.0)
             } else if ext_op == GLSL_FCLAMP {
                 let lo = vm.regs[inst.op3.to_u64()]
                 let hi = vm.regs[inst.op4.to_u64()]
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(
-                    clamp_f32(a.x, lo.x, hi.x)
-                    clamp_f32(a.y, lo.y, hi.y)
-                    clamp_f32(a.z, lo.z, hi.z)
-                    clamp_f32(a.w, lo.w, hi.w)
+                    clamp_f32(a.x, lo.x, hi.x), clamp_f32(a.y, lo.y, hi.y),
+                    clamp_f32(a.z, lo.z, hi.z), clamp_f32(a.w, lo.w, hi.w)
                 )
+            } else if ext_op == GLSL_SMOOTHSTEP {
+                let e1 = vm.regs[inst.op3.to_u64()].x
+                let x = vm.regs[inst.op4.to_u64()].x
+                let r = smoothstep_f32(a.x, e1, x)
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+            } else if ext_op == GLSL_STEP {
+                let x = vm.regs[inst.op3.to_u64()].x
+                let r = if x < a.x { 0.0 } else { 1.0 }
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(r, r, r, r)
+            } else if ext_op == GLSL_FLOOR {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.floor(a.x), std.f32.floor(a.y), std.f32.floor(a.z), std.f32.floor(a.w))
+            } else if ext_op == GLSL_FRACT {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(fract_f32(a.x), fract_f32(a.y), fract_f32(a.z), fract_f32(a.w))
+            } else if ext_op == GLSL_SIN {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.sin(a.x), std.f32.sin(a.y), std.f32.sin(a.z), std.f32.sin(a.w))
+            } else if ext_op == GLSL_COS {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.cos(a.x), std.f32.cos(a.y), std.f32.cos(a.z), std.f32.cos(a.w))
+            } else if ext_op == GLSL_EXP {
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.exp(a.x), std.f32.exp(a.y), std.f32.exp(a.z), std.f32.exp(a.w))
             } else if ext_op == GLSL_FABS {
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(std.f32.abs(a.x), std.f32.abs(a.y), std.f32.abs(a.z), std.f32.abs(a.w))
             } else if ext_op == GLSL_POW {
@@ -524,21 +884,21 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
                 let ax = if a.x < 0.0 { 0.0 } else { a.x }
                 let sx = std.f32.sqrt(ax)
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(sx, sx, sx, sx)
+            } else if ext_op == GLSL_INVERSE_SQRT {
+                let ax = if a.x < 1.0e-7 { 1.0e-7 } else { a.x }
+                let isx = 1.0 / std.f32.sqrt(ax)
+                vm.regs[inst.result_id.to_u64()] = Vec4.new(isx, isx, isx, isx)
             } else if ext_op == GLSL_FMAX {
                 let b = vm.regs[inst.op3.to_u64()]
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(
-                    if a.x > b.x { a.x } else { b.x }
-                    if a.y > b.y { a.y } else { b.y }
-                    if a.z > b.z { a.z } else { b.z }
-                    if a.w > b.w { a.w } else { b.w }
+                    if a.x > b.x { a.x } else { b.x }, if a.y > b.y { a.y } else { b.y },
+                    if a.z > b.z { a.z } else { b.z }, if a.w > b.w { a.w } else { b.w }
                 )
             } else if ext_op == GLSL_FMIN {
                 let b = vm.regs[inst.op3.to_u64()]
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(
-                    if a.x < b.x { a.x } else { b.x }
-                    if a.y < b.y { a.y } else { b.y }
-                    if a.z < b.z { a.z } else { b.z }
-                    if a.w < b.w { a.w } else { b.w }
+                    if a.x < b.x { a.x } else { b.x }, if a.y < b.y { a.y } else { b.y },
+                    if a.z < b.z { a.z } else { b.z }, if a.w < b.w { a.w } else { b.w }
                 )
             } else if ext_op == GLSL_REFLECT {
                 let b = vm.regs[inst.op3.to_u64()]
@@ -548,19 +908,397 @@ pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput
                 let b = vm.regs[inst.op3.to_u64()]
                 let t = vm.regs[inst.op4.to_u64()].x
                 vm.regs[inst.result_id.to_u64()] = Vec4.new(
-                    a.x + (b.x - a.x) * t
-                    a.y + (b.y - a.y) * t
-                    a.z + (b.z - a.z) * t
-                    a.w + (b.w - a.w) * t
+                    a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                    a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t
                 )
             }
         }
-
         pc = pc + 1u64
     }
 
     vm.steps_last = steps
-    .Ok(vm.regs[m.out_color_id.to_u64()])
+    .Ok(steps)
+}
+
+priv fn init_scalar_regs(mut vm: SpirvVm, m: SpirvModule) {
+    let n_regs = vm.regs.len()
+    let c_len = m.constants.len()
+    let init_len = if n_regs < c_len { n_regs } else { c_len }
+    for i in 0u64..init_len {
+        vm.regs[i] = m.constants[i]
+        vm.ptr_base[i] = 0u32
+        vm.ptr_comp[i] = -1i32
+    }
+}
+
+pub fn SpirvVm.exec_vertex(
+    mut vm: SpirvVm,
+    m: SpirvModule,
+    v_in: Vertex,
+    pc_data: PushConstants,
+) -> Result<VertOut, SpirvError> {
+    init_scalar_regs(mut vm, m)
+    if m.in_pos_id < m.bound {
+        vm.regs[m.in_pos_id.to_u64()] = Vec4.new(v_in.pos.x, v_in.pos.y, v_in.pos.z, 1.0)
+    }
+    if m.in_normal_id < m.bound {
+        vm.regs[m.in_normal_id.to_u64()] = Vec4.new(v_in.normal.x, v_in.normal.y, v_in.normal.z, 0.0)
+    }
+    if m.in_color_id < m.bound {
+        vm.regs[m.in_color_id.to_u64()] = Vec4.new(v_in.color.x, v_in.color.y, v_in.color.z, 1.0)
+    }
+    if m.in_uv_id < m.bound {
+        vm.regs[m.in_uv_id.to_u64()] = Vec4.new(v_in.uv.x, v_in.uv.y, 0.0, 0.0)
+    }
+    let empty_tex: [u32; 0] = []
+    match exec_vm_scalar_core(mut vm, m, pc_data, empty_tex, 0u32) {
+        .Ok(_) => {
+            let clip = if m.out_pos_id < m.bound { vm.regs[m.out_pos_id.to_u64()] } else { Vec4 {} }
+            let n4 = if m.out_normal_id < m.bound { vm.regs[m.out_normal_id.to_u64()] } else { Vec4.new(v_in.normal.x, v_in.normal.y, v_in.normal.z, 0.0) }
+            let v4 = if m.out_view_id < m.bound { vm.regs[m.out_view_id.to_u64()] } else { Vec4.new(0.0, 0.0, 1.0, 0.0) }
+            let c4 = if m.out_color_id < m.bound { vm.regs[m.out_color_id.to_u64()] } else { Vec4.new(v_in.color.x, v_in.color.y, v_in.color.z, 1.0) }
+            let l4 = if m.out_light_id < m.bound { vm.regs[m.out_light_id.to_u64()] } else { pc_data.light_dir }
+            let uv4 = if m.out_uv_id < m.bound { vm.regs[m.out_uv_id.to_u64()] } else { Vec4.new(v_in.uv.x, v_in.uv.y, 0.0, 0.0) }
+            .Ok(VertOut {
+                clip
+                normal: Vec3.new(n4.x, n4.y, n4.z)
+                view_dir: Vec3.new(v4.x, v4.y, v4.z)
+                color: Vec3.new(c4.x, c4.y, c4.z)
+                light_dir: Vec3.new(l4.x, l4.y, l4.z)
+                uv: Vec2.new(uv4.x, uv4.y)
+            })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn SpirvVm.exec_fragment_tex(
+    mut vm: SpirvVm,
+    m: SpirvModule,
+    input: ShaderInput,
+    tex_pix: [u32],
+    tex_size: u32,
+) -> Result<Vec4, SpirvError> {
+    init_scalar_regs(mut vm, m)
+    vm.regs[m.in_normal_id.to_u64()] = Vec4.new(input.normal.x, input.normal.y, input.normal.z, 0.0)
+    vm.regs[m.in_view_id.to_u64()] = Vec4.new(input.view_dir.x, input.view_dir.y, input.view_dir.z, 0.0)
+    vm.regs[m.in_color_id.to_u64()] = Vec4.new(input.color.x, input.color.y, input.color.z, 1.0)
+    vm.regs[m.in_light_id.to_u64()] = Vec4.new(input.light_dir.x, input.light_dir.y, input.light_dir.z, 0.0)
+    if m.in_uv_id < m.bound {
+        vm.regs[m.in_uv_id.to_u64()] = Vec4.new(input.uv.x, input.uv.y, 0.0, 0.0)
+    }
+    let pc_def = PushConstants {}
+    match exec_vm_scalar_core(mut vm, m, pc_def, tex_pix, tex_size) {
+        .Ok(_) => .Ok(vm.regs[m.out_color_id.to_u64()])
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn SpirvVm.exec_fragment(mut vm: SpirvVm, m: SpirvModule, input: ShaderInput) -> Result<Vec4, SpirvError> {
+    let empty_tex: [u32; 0] = []
+    SpirvVm.exec_fragment_tex(mut vm, m, input, empty_tex, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// True 4-Wide SIMD SPIR-V Fragment VM (zero heap allocations inside exec_fragment4!)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn pick_lane4(rx: simd<f32, 4>, ry: simd<f32, 4>, rz: simd<f32, 4>, rw: simd<f32, 4>, idx: u32) -> simd<f32, 4> {
+    match idx {
+        0u32 => rx
+        1u32 => ry
+        2u32 => rz
+        _ => rw
+    }
+}
+
+@inline
+priv fn simd_sin4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(x)
+    std.simd.f32x4.from_array([std.f32.sin(a[0u64]), std.f32.sin(a[1u64]), std.f32.sin(a[2u64]), std.f32.sin(a[3u64])])
+}
+
+@inline
+priv fn simd_cos4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(x)
+    std.simd.f32x4.from_array([std.f32.cos(a[0u64]), std.f32.cos(a[1u64]), std.f32.cos(a[2u64]), std.f32.cos(a[3u64])])
+}
+
+@inline
+priv fn simd_pow4_ab(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    let aa = std.simd.f32x4.to_array(std.simd.f32x4.max(a, std.simd.f32x4.splat(0.0)))
+    let ba = std.simd.f32x4.to_array(b)
+    std.simd.f32x4.from_array([
+        std.f32.pow(aa[0u64], ba[0u64]), std.f32.pow(aa[1u64], ba[1u64]),
+        std.f32.pow(aa[2u64], ba[2u64]), std.f32.pow(aa[3u64], ba[3u64]),
+    ])
+}
+
+@inline
+priv fn simd_exp4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(x)
+    std.simd.f32x4.from_array([std.f32.exp(a[0u64]), std.f32.exp(a[1u64]), std.f32.exp(a[2u64]), std.f32.exp(a[3u64])])
+}
+
+@inline
+priv fn simd_floor4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(x)
+    std.simd.f32x4.from_array([std.f32.floor(a[0u64]), std.f32.floor(a[1u64]), std.f32.floor(a[2u64]), std.f32.floor(a[3u64])])
+}
+
+pub fn SpirvVm4.exec_fragment4(
+    mut vm: SpirvVm4,
+    m: SpirvModule,
+    nx: simd<f32, 4>, ny: simd<f32, 4>, nz: simd<f32, 4>,
+    vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>,
+    lx: simd<f32, 4>, ly: simd<f32, 4>, lz: simd<f32, 4>,
+    cr: simd<f32, 4>, cg: simd<f32, 4>, cb: simd<f32, 4>,
+    u: simd<f32, 4>, v: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, bool) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let eps = std.simd.f32x4.splat(1.0e-7)
+
+    let n_regs = vm.rx.len()
+    let c_len = m.constants.len()
+    let init_len = if n_regs < c_len { n_regs } else { c_len }
+    for i in 0u64..init_len {
+        let c = m.constants[i]
+        vm.rx[i] = std.simd.f32x4.splat(c.x)
+        vm.ry[i] = std.simd.f32x4.splat(c.y)
+        vm.rz[i] = std.simd.f32x4.splat(c.z)
+        vm.rw[i] = std.simd.f32x4.splat(c.w)
+        vm.ptr_base[i] = 0u32
+        vm.ptr_comp[i] = -1i32
+    }
+
+    let ni = m.in_normal_id.to_u64()
+    vm.rx[ni] = nx; vm.ry[ni] = ny; vm.rz[ni] = nz; vm.rw[ni] = zero
+    let vi = m.in_view_id.to_u64()
+    vm.rx[vi] = vx; vm.ry[vi] = vy; vm.rz[vi] = vz; vm.rw[vi] = zero
+    let ci = m.in_color_id.to_u64()
+    vm.rx[ci] = cr; vm.ry[ci] = cg; vm.rz[ci] = cb; vm.rw[ci] = one
+    let li = m.in_light_id.to_u64()
+    vm.rx[li] = lx; vm.ry[li] = ly; vm.rz[li] = lz; vm.rw[li] = zero
+    if m.in_uv_id < m.bound {
+        let ui = m.in_uv_id.to_u64()
+        vm.rx[ui] = u; vm.ry[ui] = v; vm.rz[ui] = zero; vm.rw[ui] = zero
+    }
+
+    let pc: u64 = m.exec_start.to_u64()
+    let end_pc = m.insts.len()
+    let steps: u32 = 0u32
+
+    while pc < end_pc {
+        if steps >= vm.max_steps {
+            vm.steps_last = steps
+            return (one, zero, one, false)
+        }
+        steps = steps + 1u32
+
+        let inst = m.insts[pc]
+        let op = inst.opcode
+        if op == OP_RETURN || op == OP_FUNCTION_END {
+            break
+        } else if op == OP_LABEL || op == OP_VARIABLE || op == OP_SAMPLED_IMAGE || op == OP_SELECTION_MERGE || op == OP_LOOP_MERGE {
+            // NOP
+        } else if op == OP_ACCESS_CHAIN {
+            let rid = inst.result_id.to_u64()
+            let base = inst.op0
+            let c_idx = if inst.extra_count > 0u8 && inst.op1 < m.bound { m.int_consts[inst.op1.to_u64()] } else { -1i32 }
+            if c_idx >= 0i32 && c_idx <= 3i32 {
+                vm.ptr_base[rid] = base
+                vm.ptr_comp[rid] = c_idx
+            } else {
+                let bu = base.to_u64()
+                vm.rx[rid] = vm.rx[bu]; vm.ry[rid] = vm.ry[bu]; vm.rz[rid] = vm.rz[bu]; vm.rw[rid] = vm.rw[bu]
+                vm.ptr_base[rid] = base
+                vm.ptr_comp[rid] = -1i32
+            }
+        } else if op == OP_LOAD {
+            let rid = inst.result_id.to_u64()
+            let su = inst.op0.to_u64()
+            let comp = vm.ptr_comp[su]
+            if comp >= 0i32 && comp <= 3i32 {
+                let bu = vm.ptr_base[su].to_u64()
+                let s = pick_lane4(vm.rx[bu], vm.ry[bu], vm.rz[bu], vm.rw[bu], comp.to_u32())
+                vm.rx[rid] = s; vm.ry[rid] = s; vm.rz[rid] = s; vm.rw[rid] = s
+            } else {
+                vm.rx[rid] = vm.rx[su]; vm.ry[rid] = vm.ry[su]; vm.rz[rid] = vm.rz[su]; vm.rw[rid] = vm.rw[su]
+            }
+            vm.ptr_comp[rid] = -1i32
+        } else if op == OP_STORE {
+            let du = inst.op0.to_u64()
+            let vu = inst.op1.to_u64()
+            let comp = vm.ptr_comp[du]
+            if comp >= 0i32 && comp <= 3i32 {
+                let bu = vm.ptr_base[du].to_u64()
+                let sv = vm.rx[vu]
+                match comp {
+                    0i32 => { vm.rx[bu] = sv }
+                    1i32 => { vm.ry[bu] = sv }
+                    2i32 => { vm.rz[bu] = sv }
+                    _ => { vm.rw[bu] = sv }
+                }
+            } else {
+                vm.rx[du] = vm.rx[vu]; vm.ry[du] = vm.ry[vu]; vm.rz[du] = vm.rz[vu]; vm.rw[du] = vm.rw[vu]
+            }
+        } else if op == OP_FADD {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            vm.rx[r] = std.simd.f32x4.add(vm.rx[a], vm.rx[b])
+            vm.ry[r] = std.simd.f32x4.add(vm.ry[a], vm.ry[b])
+            vm.rz[r] = std.simd.f32x4.add(vm.rz[a], vm.rz[b])
+            vm.rw[r] = std.simd.f32x4.add(vm.rw[a], vm.rw[b])
+        } else if op == OP_FSUB {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            vm.rx[r] = std.simd.f32x4.sub(vm.rx[a], vm.rx[b])
+            vm.ry[r] = std.simd.f32x4.sub(vm.ry[a], vm.ry[b])
+            vm.rz[r] = std.simd.f32x4.sub(vm.rz[a], vm.rz[b])
+            vm.rw[r] = std.simd.f32x4.sub(vm.rw[a], vm.rw[b])
+        } else if op == OP_FMUL {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            vm.rx[r] = std.simd.f32x4.mul(vm.rx[a], vm.rx[b])
+            vm.ry[r] = std.simd.f32x4.mul(vm.ry[a], vm.ry[b])
+            vm.rz[r] = std.simd.f32x4.mul(vm.rz[a], vm.rz[b])
+            vm.rw[r] = std.simd.f32x4.mul(vm.rw[a], vm.rw[b])
+        } else if op == OP_FDIV {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            vm.rx[r] = std.simd.f32x4.div(vm.rx[a], std.simd.f32x4.select(vm.rx[b] == zero, one, vm.rx[b]))
+            vm.ry[r] = std.simd.f32x4.div(vm.ry[a], std.simd.f32x4.select(vm.ry[b] == zero, one, vm.ry[b]))
+            vm.rz[r] = std.simd.f32x4.div(vm.rz[a], std.simd.f32x4.select(vm.rz[b] == zero, one, vm.rz[b]))
+            vm.rw[r] = std.simd.f32x4.div(vm.rw[a], std.simd.f32x4.select(vm.rw[b] == zero, one, vm.rw[b]))
+        } else if op == OP_FNEGATE {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64()
+            vm.rx[r] = std.simd.f32x4.neg(vm.rx[a]); vm.ry[r] = std.simd.f32x4.neg(vm.ry[a])
+            vm.rz[r] = std.simd.f32x4.neg(vm.rz[a]); vm.rw[r] = std.simd.f32x4.neg(vm.rw[a])
+        } else if op == OP_VECTOR_TIMES_SCALAR {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let s = vm.rx[inst.op1.to_u64()]
+            vm.rx[r] = std.simd.f32x4.mul(vm.rx[a], s); vm.ry[r] = std.simd.f32x4.mul(vm.ry[a], s)
+            vm.rz[r] = std.simd.f32x4.mul(vm.rz[a], s); vm.rw[r] = std.simd.f32x4.mul(vm.rw[a], s)
+        } else if op == OP_DOT {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            let d = std.simd.f32x4.fma(vm.rx[a], vm.rx[b], std.simd.f32x4.fma(vm.ry[a], vm.ry[b], std.simd.f32x4.mul(vm.rz[a], vm.rz[b])))
+            vm.rx[r] = d; vm.ry[r] = d; vm.rz[r] = d; vm.rw[r] = d
+        } else if op == OP_FORD_LESS_THAN {
+            let r = inst.result_id.to_u64(); let m4 = vm.rx[inst.op0.to_u64()] < vm.rx[inst.op1.to_u64()]
+            let s = std.simd.f32x4.select(m4, one, zero)
+            vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+        } else if op == OP_FORD_GREATER_THAN {
+            let r = inst.result_id.to_u64(); let m4 = vm.rx[inst.op0.to_u64()] > vm.rx[inst.op1.to_u64()]
+            let s = std.simd.f32x4.select(m4, one, zero)
+            vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+        } else if op == OP_SELECT {
+            let r = inst.result_id.to_u64()
+            let m4 = vm.rx[inst.op0.to_u64()] != zero
+            let t = inst.op1.to_u64(); let f = inst.op2.to_u64()
+            vm.rx[r] = std.simd.f32x4.select(m4, vm.rx[t], vm.rx[f])
+            vm.ry[r] = std.simd.f32x4.select(m4, vm.ry[t], vm.ry[f])
+            vm.rz[r] = std.simd.f32x4.select(m4, vm.rz[t], vm.rz[f])
+            vm.rw[r] = std.simd.f32x4.select(m4, vm.rw[t], vm.rw[f])
+        } else if op == OP_COMPOSITE_EXTRACT {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64()
+            let s = pick_lane4(vm.rx[a], vm.ry[a], vm.rz[a], vm.rw[a], inst.op1)
+            vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+        } else if op == OP_COMPOSITE_CONSTRUCT {
+            let r = inst.result_id.to_u64()
+            if inst.extra_count == 2u8 {
+                let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+                vm.rx[r] = vm.rx[a]; vm.ry[r] = vm.ry[a]; vm.rz[r] = vm.rz[a]; vm.rw[r] = vm.rx[b]
+            } else {
+                vm.rx[r] = vm.rx[inst.op0.to_u64()]
+                vm.ry[r] = vm.rx[inst.op1.to_u64()]
+                vm.rz[r] = vm.rx[inst.op2.to_u64()]
+                vm.rw[r] = if inst.extra_count >= 4u8 { vm.rx[inst.op3.to_u64()] } else { one }
+            }
+        } else if op == OP_VECTOR_SHUFFLE {
+            let r = inst.result_id.to_u64(); let a = inst.op0.to_u64(); let b = inst.op1.to_u64()
+            vm.rx[r] = if inst.op2 < 4u32 { pick_lane4(vm.rx[a], vm.ry[a], vm.rz[a], vm.rw[a], inst.op2) } else { pick_lane4(vm.rx[b], vm.ry[b], vm.rz[b], vm.rw[b], inst.op2 - 4u32) }
+            vm.ry[r] = if inst.op3 < 4u32 { pick_lane4(vm.rx[a], vm.ry[a], vm.rz[a], vm.rw[a], inst.op3) } else { pick_lane4(vm.rx[b], vm.ry[b], vm.rz[b], vm.rw[b], inst.op3 - 4u32) }
+            vm.rz[r] = if inst.op4 < 4u32 { pick_lane4(vm.rx[a], vm.ry[a], vm.rz[a], vm.rw[a], inst.op4) } else { pick_lane4(vm.rx[b], vm.ry[b], vm.rz[b], vm.rw[b], inst.op4 - 4u32) }
+            vm.rw[r] = one
+        } else if op == OP_EXT_INST {
+            let r = inst.result_id.to_u64()
+            let ext_op = inst.op1
+            let a = inst.op2.to_u64()
+            if ext_op == GLSL_NORMALIZE {
+                let len2 = std.simd.f32x4.max(std.simd.f32x4.fma(vm.rx[a], vm.rx[a], std.simd.f32x4.fma(vm.ry[a], vm.ry[a], std.simd.f32x4.mul(vm.rz[a], vm.rz[a]))), eps)
+                let inv_l = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(len2))
+                vm.rx[r] = std.simd.f32x4.mul(vm.rx[a], inv_l)
+                vm.ry[r] = std.simd.f32x4.mul(vm.ry[a], inv_l)
+                vm.rz[r] = std.simd.f32x4.mul(vm.rz[a], inv_l)
+                vm.rw[r] = zero
+            } else if ext_op == GLSL_FCLAMP {
+                let lo = inst.op3.to_u64(); let hi = inst.op4.to_u64()
+                vm.rx[r] = std.simd.f32x4.min(std.simd.f32x4.max(vm.rx[a], vm.rx[lo]), vm.rx[hi])
+                vm.ry[r] = std.simd.f32x4.min(std.simd.f32x4.max(vm.ry[a], vm.ry[lo]), vm.ry[hi])
+                vm.rz[r] = std.simd.f32x4.min(std.simd.f32x4.max(vm.rz[a], vm.rz[lo]), vm.rz[hi])
+                vm.rw[r] = std.simd.f32x4.min(std.simd.f32x4.max(vm.rw[a], vm.rw[lo]), vm.rw[hi])
+            } else if ext_op == GLSL_SMOOTHSTEP {
+                let e0 = vm.rx[a]
+                let e1 = vm.rx[inst.op3.to_u64()]
+                let x = vm.rx[inst.op4.to_u64()]
+                let denom = std.simd.f32x4.sub(e1, e0)
+                let safe_d = std.simd.f32x4.select(std.simd.f32x4.abs(denom) < eps, one, denom)
+                let t = std.simd.f32x4.clamp(std.simd.f32x4.div(std.simd.f32x4.sub(x, e0), safe_d), 0.0, 1.0)
+                let ss = std.simd.f32x4.mul(std.simd.f32x4.mul(t, t), std.simd.f32x4.fma(t, std.simd.f32x4.splat(-2.0), std.simd.f32x4.splat(3.0)))
+                vm.rx[r] = ss; vm.ry[r] = ss; vm.rz[r] = ss; vm.rw[r] = ss
+            } else if ext_op == GLSL_STEP {
+                let s = std.simd.f32x4.select(vm.rx[inst.op3.to_u64()] < vm.rx[a], zero, one)
+                vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_FABS {
+                vm.rx[r] = std.simd.f32x4.abs(vm.rx[a]); vm.ry[r] = std.simd.f32x4.abs(vm.ry[a])
+                vm.rz[r] = std.simd.f32x4.abs(vm.rz[a]); vm.rw[r] = std.simd.f32x4.abs(vm.rw[a])
+            } else if ext_op == GLSL_SIN {
+                let s = simd_sin4(vm.rx[a]); vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_COS {
+                let s = simd_cos4(vm.rx[a]); vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_POW {
+                let s = simd_pow4_ab(vm.rx[a], vm.rx[inst.op3.to_u64()])
+                vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_EXP {
+                let s = simd_exp4(vm.rx[a]); vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_FLOOR {
+                let s = simd_floor4(vm.rx[a]); vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_FRACT {
+                let s = std.simd.f32x4.sub(vm.rx[a], simd_floor4(vm.rx[a]))
+                vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_SQRT {
+                let s = std.simd.f32x4.sqrt(std.simd.f32x4.max(vm.rx[a], zero))
+                vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_INVERSE_SQRT {
+                let s = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(std.simd.f32x4.max(vm.rx[a], eps)))
+                vm.rx[r] = s; vm.ry[r] = s; vm.rz[r] = s; vm.rw[r] = s
+            } else if ext_op == GLSL_FMAX {
+                let b = inst.op3.to_u64()
+                vm.rx[r] = std.simd.f32x4.max(vm.rx[a], vm.rx[b]); vm.ry[r] = std.simd.f32x4.max(vm.ry[a], vm.ry[b])
+                vm.rz[r] = std.simd.f32x4.max(vm.rz[a], vm.rz[b]); vm.rw[r] = std.simd.f32x4.max(vm.rw[a], vm.rw[b])
+            } else if ext_op == GLSL_FMIN {
+                let b = inst.op3.to_u64()
+                vm.rx[r] = std.simd.f32x4.min(vm.rx[a], vm.rx[b]); vm.ry[r] = std.simd.f32x4.min(vm.ry[a], vm.ry[b])
+                vm.rz[r] = std.simd.f32x4.min(vm.rz[a], vm.rz[b]); vm.rw[r] = std.simd.f32x4.min(vm.rw[a], vm.rw[b])
+            } else if ext_op == GLSL_FMIX {
+                let b = inst.op3.to_u64(); let t = vm.rx[inst.op4.to_u64()]
+                vm.rx[r] = std.simd.f32x4.fma(std.simd.f32x4.sub(vm.rx[b], vm.rx[a]), t, vm.rx[a])
+                vm.ry[r] = std.simd.f32x4.fma(std.simd.f32x4.sub(vm.ry[b], vm.ry[a]), t, vm.ry[a])
+                vm.rz[r] = std.simd.f32x4.fma(std.simd.f32x4.sub(vm.rz[b], vm.rz[a]), t, vm.rz[a])
+                vm.rw[r] = std.simd.f32x4.fma(std.simd.f32x4.sub(vm.rw[b], vm.rw[a]), t, vm.rw[a])
+            } else if ext_op == GLSL_REFLECT {
+                let b = inst.op3.to_u64()
+                let d2 = std.simd.f32x4.mul(std.simd.f32x4.splat(2.0),
+                    std.simd.f32x4.fma(vm.rx[a], vm.rx[b], std.simd.f32x4.fma(vm.ry[a], vm.ry[b], std.simd.f32x4.mul(vm.rz[a], vm.rz[b]))))
+                vm.rx[r] = std.simd.f32x4.sub(vm.rx[a], std.simd.f32x4.mul(vm.rx[b], d2))
+                vm.ry[r] = std.simd.f32x4.sub(vm.ry[a], std.simd.f32x4.mul(vm.ry[b], d2))
+                vm.rz[r] = std.simd.f32x4.sub(vm.rz[a], std.simd.f32x4.mul(vm.rz[b], d2))
+                vm.rw[r] = zero
+            }
+        }
+        pc = pc + 1u64
+    }
+
+    vm.steps_last = steps
+    let oi = m.out_color_id.to_u64()
+    (vm.rx[oi], vm.ry[oi], vm.rz[oi], true)
 }
 
 priv fn push_inst(mut out: Vec<u32>, opcode: u16, word_count: u16) {

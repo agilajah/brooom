@@ -238,6 +238,45 @@ priv fn clip_and_push_tri(
     }
 }
 
+pub fn setup_triangles_spirv_vert(
+    verts: [Vertex],
+    indices: [u32],
+    vert_mod: SpirvModule,
+    pc: PushConstants,
+    width: u32,
+    height: u32,
+    mut out_tris: Vec<TriSetup>,
+) {
+    out_tris.clear()
+    let vm = SpirvVm.new(vert_mod.bound, SPIRV_DEFAULT_FUEL)
+    let tri_count = indices.len() / 3u64
+
+    for t in 0..tri_count {
+        let base = t * 3u64
+        let v0 = verts[indices[base].to_u64()]
+        let v1 = verts[indices[base + 1u64].to_u64()]
+        let v2 = verts[indices[base + 2u64].to_u64()]
+
+        let o0 = match SpirvVm.exec_vertex(mut vm, vert_mod, v0, pc) {
+            .Ok(o) => o
+            .Err(_) => continue
+        }
+        let o1 = match SpirvVm.exec_vertex(mut vm, vert_mod, v1, pc) {
+            .Ok(o) => o
+            .Err(_) => continue
+        }
+        let o2 = match SpirvVm.exec_vertex(mut vm, vert_mod, v2, pc) {
+            .Ok(o) => o
+            .Err(_) => continue
+        }
+
+        let cv0 = ClipVert { clip: o0.clip, wp: v0.pos, wn: o0.normal, col: o0.color, uv: o0.uv, mat: v0.material }
+        let cv1 = ClipVert { clip: o1.clip, wp: v1.pos, wn: o1.normal, col: o1.color, uv: o1.uv, mat: v0.material }
+        let cv2 = ClipVert { clip: o2.clip, wp: v2.pos, wn: o2.normal, col: o2.color, uv: o2.uv, mat: v0.material }
+        clip_and_push_tri(cv0, cv1, cv2, width, height, mut out_tris)
+    }
+}
+
 pub fn setup_triangles(
     verts: [Vertex],
     indices: [u32],
@@ -963,6 +1002,7 @@ pub fn rasterize_tile_simd(
     mut depth_tile: [f32],
     spirv_opt: Option<SpirvModule>,
     mut vm: SpirvVm,
+    mut vm4: SpirvVm4,
     tex_size: u32,
     metal_alb: [u32],
     metal_nrm: [u32],
@@ -1073,6 +1113,51 @@ pub fn rasterize_tile_simd(
                                     let lu = lane.to_u64()
                                     color_tile[idx0 + lu] = ra[lu] | (ga[lu] << 8u32) | (ba[lu] << 16u32) | 0xFF00_0000u32
                                 }
+                            }
+                        } else if params.shade_mode == SHADE_SPIRV_VM && base_mat != 2u32 && base_mat != 3u32 && !show_heat && (match spirv_opt { .Some(m) => !m.has_branch && vm4.rx.len() >= m.bound.to_u64(), .None => false }) {
+                            // 4-wide SIMD SPIR-V fragment VM wave execution (zero heap allocs!)
+                            match spirv_opt {
+                                .Some(m) => {
+                                    let one4v = std.simd.f32x4.splat(1.0)
+                                    let eps4 = std.simd.f32x4.splat(1.0e-7)
+                                    let iw4 = std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.inv_w0),
+                                        std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.inv_w1), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.inv_w2))))
+                                    let wv4 = std.simd.f32x4.div(one4v, std.simd.f32x4.max(iw4, eps4))
+                                    let nx4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.x), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.x)))), wv4)
+                                    let ny4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.y), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.y)))), wv4)
+                                    let nz4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.n0.z), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.n1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.n2.z)))), wv4)
+                                    let px4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.x), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.x)))), wv4)
+                                    let py4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.y), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.y)))), wv4)
+                                    let pz4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.wp0.z), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.wp1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.wp2.z)))), wv4)
+                                    let vx4 = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.x), px4)
+                                    let vy4 = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.y), py4)
+                                    let vz4 = std.simd.f32x4.sub(std.simd.f32x4.splat(params.eye.z), pz4)
+                                    let inv_vl = std.simd.f32x4.div(one4v, std.simd.f32x4.sqrt(std.simd.f32x4.max(std.simd.f32x4.fma(vx4, vx4, std.simd.f32x4.fma(vy4, vy4, std.simd.f32x4.mul(vz4, vz4))), eps4)))
+                                    let lk = Vec3.normalize(params.key_light)
+                                    let ar4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.x), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.x)))), wv4)
+                                    let ag4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.y), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.y)))), wv4)
+                                    let ab4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.c0.z), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.c1.z), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.c2.z)))), wv4)
+                                    let u4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.uv0.x), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.uv1.x), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.uv2.x)))), wv4)
+                                    let v4 = std.simd.f32x4.mul(std.simd.f32x4.fma(w0, std.simd.f32x4.splat(tri.uv0.y), std.simd.f32x4.fma(w1, std.simd.f32x4.splat(tri.uv1.y), std.simd.f32x4.mul(w2, std.simd.f32x4.splat(tri.uv2.y)))), wv4)
+
+                                    let (or4, og4, ob4, _ok) = SpirvVm4.exec_fragment4(
+                                        mut vm4, m,
+                                        nx4, ny4, nz4,
+                                        std.simd.f32x4.mul(vx4, inv_vl), std.simd.f32x4.mul(vy4, inv_vl), std.simd.f32x4.mul(vz4, inv_vl),
+                                        std.simd.f32x4.splat(lk.x), std.simd.f32x4.splat(lk.y), std.simd.f32x4.splat(lk.z),
+                                        ar4, ag4, ab4, u4, v4,
+                                    )
+                                    let ra = std.simd.u32x4.to_array(aces_srgb_u32x4(or4))
+                                    let ga = std.simd.u32x4.to_array(aces_srgb_u32x4(og4))
+                                    let ba = std.simd.u32x4.to_array(aces_srgb_u32x4(ob4))
+                                    for lane in 0u32..4u32 {
+                                        if (z_mask & (1u32 << lane)) != 0u32 && (px + lane) < max_x {
+                                            let lu = lane.to_u64()
+                                            color_tile[idx0 + lu] = ra[lu] | (ga[lu] << 8u32) | (ba[lu] << 16u32) | 0xFF00_0000u32
+                                        }
+                                    }
+                                }
+                                .None => {}
                             }
                         } else {
                         let w0_arr = std.simd.f32x4.to_array(w0)

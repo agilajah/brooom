@@ -341,10 +341,100 @@ pub fn c_brooom_real_vk_submit_draw(
 
     let mode_label = match shade_mode {
         SHADE_HEATMAP_SPLIT => "SUPER-TILE HEATMAP"
-        SHADE_SPIRV_VM => "GLSL -> SPIR-V VM"
+        SHADE_SPIRV_VM => "SPIR-V SIMD4 VM"
         SHADE_PASSES_SPLIT => "4-PASS DIAGNOSTIC"
-        _ => "REACTOR PBR + BLOOM"
+        _ => "GGX PBR + SHADOWS"
     }
     draw_hud(mut out_rgba, width, height, stats, mode_label, "REAL VULKAN APP * LIBVULKAN.1.DYLIB")
+    VK_SUCCESS
+}
+
+@export("brooom_real_vk_submit_indexed_draw")
+pub fn c_brooom_real_vk_submit_indexed_draw(
+    width: u32,
+    height: u32,
+    index_count: u32,
+    verts_f: [f32],
+    indices_in: [u32],
+    pc_f: [f32],
+    vert_spv_words: [u32],
+    frag_spv_words: [u32],
+    mut out_rgba: [u32],
+) -> i32 {
+    let px_count = width.to_u64() * height.to_u64()
+    if width == 0u32 || height == 0u32 || out_rgba.len() < px_count {
+        return VK_ERROR_INITIALIZATION_FAILED
+    }
+
+    // Unpack caller's interleaved 12-float (48 B) Vertex buffer: pos3, norm3, uv2, col3, mat1
+    let v_count = verts_f.len() / 12u64
+    let verts = Vec.with_capacity<Vertex>(v_count)
+    for i in 0u64..v_count {
+        let o = i * 12u64
+        verts.push(Vertex {
+            pos: Vec3.new(verts_f[o], verts_f[o + 1u64], verts_f[o + 2u64])
+            normal: Vec3.new(verts_f[o + 3u64], verts_f[o + 4u64], verts_f[o + 5u64])
+            uv: Vec2.new(verts_f[o + 6u64], verts_f[o + 7u64])
+            color: Vec3.new(verts_f[o + 8u64], verts_f[o + 9u64], verts_f[o + 10u64])
+            material: verts_f[o + 11u64].to_u32()
+        })
+    }
+
+    let i_len = if index_count.to_u64() < indices_in.len() { index_count.to_u64() } else { indices_in.len() }
+    let indices = Vec.with_capacity<u32>(i_len)
+    for i in 0u64..i_len { indices.push(indices_in[i]) }
+
+    let pc = PushConstants {}
+    let vp = Mat4.identity()
+    if pc_f.len() >= 16u64 {
+        pc.mvp_c0 = Vec4.new(pc_f[0u64], pc_f[1u64], pc_f[2u64], pc_f[3u64])
+        pc.mvp_c1 = Vec4.new(pc_f[4u64], pc_f[5u64], pc_f[6u64], pc_f[7u64])
+        pc.mvp_c2 = Vec4.new(pc_f[8u64], pc_f[9u64], pc_f[10u64], pc_f[11u64])
+        pc.mvp_c3 = Vec4.new(pc_f[12u64], pc_f[13u64], pc_f[14u64], pc_f[15u64])
+        vp = Mat4 {
+            m0: pc_f[0u64], m1: pc_f[1u64], m2: pc_f[2u64], m3: pc_f[3u64]
+            m4: pc_f[4u64], m5: pc_f[5u64], m6: pc_f[6u64], m7: pc_f[7u64]
+            m8: pc_f[8u64], m9: pc_f[9u64], m10: pc_f[10u64], m11: pc_f[11u64]
+            m12: pc_f[12u64], m13: pc_f[13u64], m14: pc_f[14u64], m15: pc_f[15u64]
+        }
+    }
+    if pc_f.len() >= 20u64 {
+        pc.light_dir = Vec4.new(pc_f[16u64], pc_f[17u64], pc_f[18u64], pc_f[19u64])
+    }
+    if pc_f.len() >= 24u64 {
+        pc.params = Vec4.new(pc_f[20u64], pc_f[21u64], pc_f[22u64], pc_f[23u64])
+    }
+
+    let vert_opt: Option<SpirvModule> = if vert_spv_words.len() >= 5u64 {
+        match SpirvModule.decode_and_validate(vert_spv_words) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    } else { .None }
+    let frag_opt: Option<SpirvModule> = if frag_spv_words.len() >= 5u64 {
+        match SpirvModule.decode_and_validate(frag_spv_words) {
+            .Ok(m) => .Some(m)
+            .Err(_) => .None
+        }
+    } else { .None }
+
+    let shade_mode = match frag_opt { .Some(_) => SHADE_SPIRV_VM, .None => SHADE_STUDIO_SIMD }
+    let eye = Vec3.new(0.0, 1.5, 6.2)
+    let params = FrameParams {
+        width, height, shade_mode, eye
+        key_light: Vec3.new(pc.light_dir.x, pc.light_dir.y, pc.light_dir.z)
+        time_s: pc.params.x
+        heatmap_split_x: -1.0
+    }
+
+    let sched = SuperTileScheduler.new(width, height)
+    let bloom = BloomBuffers.new(width, height)
+    let stats = SuperTileScheduler.render_indexed_frame_single(
+        mut sched, verts.view_of(), indices.view_of(),
+        vert_opt, pc, vp, Mat4.identity(), params, frag_opt, mut out_rgba,
+    )
+    apply_bloom_and_vignette_single(mut out_rgba, width, height, mut bloom, 0.52)
+    apply_fxaa_single(mut out_rgba, width, height, mut bloom)
+    draw_hud(mut out_rgba, width, height, stats, "REAL VK DRAWINDEXED", "CALLER VBO+IBO * VERT+FRAG SPIR-V SIMD4")
     VK_SUCCESS
 }

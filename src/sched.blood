@@ -153,6 +153,7 @@ priv fn shade_single_tile(
     wid: u32,
     spirv_opt: Option<SpirvModule>,
     mut vm: SpirvVm,
+    mut vm4: SpirvVm4,
     tex_size: u32,
     metal_alb: [u32],
     metal_nrm: [u32],
@@ -186,6 +187,7 @@ priv fn shade_single_tile(
             mut depth_buf,
             spirv_opt,
             mut vm,
+            mut vm4,
             tex_size,
             metal_alb,
             metal_nrm,
@@ -259,9 +261,14 @@ pub fn SuperTileScheduler.render_frame(
         } else {
             SpirvVm.new(0u32, 0u32)
         }
+        let vm4 = if params.shade_mode == SHADE_SPIRV_VM && bound_for_vm > 0u32 {
+            SpirvVm4.new(bound_for_vm, SPIRV_DEFAULT_FUEL)
+        } else {
+            SpirvVm4.new(0u32, 0u32)
+        }
         for i in 0..slice.len() {
             shade_single_tile(
-                mut slice[i], tris_view, params, wid, spirv_opt, mut vm,
+                mut slice[i], tris_view, params, wid, spirv_opt, mut vm, mut vm4,
                 tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
                 shd_depth, shd_size, light_vp,
             )
@@ -318,6 +325,10 @@ pub fn SuperTileScheduler.render_frame_single_threaded(
         .Some(m) if params.shade_mode == SHADE_SPIRV_VM => SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
         _ => SpirvVm.new(0u32, 0u32)
     }
+    let vm4 = match spirv_opt {
+        .Some(m) if params.shade_mode == SHADE_SPIRV_VM => SpirvVm4.new(m.bound, SPIRV_DEFAULT_FUEL)
+        _ => SpirvVm4.new(0u32, 0u32)
+    }
     let tris_view: [TriSetup] = s.tri_pool.view_of()
     let tex_size = s.tex.size
     let metal_alb: [u32] = s.tex.metal_albedo.view_of()
@@ -332,7 +343,7 @@ pub fn SuperTileScheduler.render_frame_single_threaded(
 
     for i in 0..s.tiles.len() {
         shade_single_tile(
-            mut s.tiles[i], tris_view, params, 0u32, spirv_opt, mut vm,
+            mut s.tiles[i], tris_view, params, 0u32, spirv_opt, mut vm, mut vm4,
             tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
             shd_depth, shd_size, light_vp,
         )
@@ -350,5 +361,131 @@ pub fn SuperTileScheduler.render_frame_single_threaded(
         worker_threads: 1u32
         render_ns: dt
         hot_allocs: 0u64
+    }
+}
+
+// Renders a frame using pre-built caller-supplied vertex/index buffers + optional SPIR-V vertex shader (single-threaded for C-ABI ICD exports).
+pub fn SuperTileScheduler.render_indexed_frame_single(
+    mut s: SuperTileScheduler,
+    verts: [Vertex],
+    indices: [u32],
+    vert_opt: Option<SpirvModule>,
+    pc: PushConstants,
+    vp: Mat4,
+    model: Mat4,
+    params: FrameParams,
+    frag_opt: Option<SpirvModule>,
+    mut fb: [u32],
+) -> FrameStats {
+    let t0 = std.perf.now_ns()
+    if (params.flags & FLAG_SHADOWS) != 0u32 {
+        render_shadow_map(verts, indices, model, params.key_light, mut s.shadow)
+    }
+    match vert_opt {
+        .Some(vm_mod) => { setup_triangles_spirv_vert(verts, indices, vm_mod, pc, s.width, s.height, mut s.tri_pool) }
+        .None => { setup_triangles(verts, indices, vp, model, s.width, s.height, mut s.tri_pool) }
+    }
+    let active_tiles = bin_triangles(mut s)
+    let total_tiles = s.tiles.len().to_u32()
+    let vm = match frag_opt {
+        .Some(m) if params.shade_mode == SHADE_SPIRV_VM => SpirvVm.new(m.bound, SPIRV_DEFAULT_FUEL)
+        _ => SpirvVm.new(0u32, 0u32)
+    }
+    let vm4 = match frag_opt {
+        .Some(m) if params.shade_mode == SHADE_SPIRV_VM => SpirvVm4.new(m.bound, SPIRV_DEFAULT_FUEL)
+        _ => SpirvVm4.new(0u32, 0u32)
+    }
+    let tris_view: [TriSetup] = s.tri_pool.view_of()
+    let tex_size = s.tex.size
+    let metal_alb: [u32] = s.tex.metal_albedo.view_of()
+    let metal_nrm: [u32] = s.tex.metal_norm.view_of()
+    let gold_alb: [u32] = s.tex.gold_albedo.view_of()
+    let gold_nrm: [u32] = s.tex.gold_norm.view_of()
+    let floor_alb: [u32] = s.tex.floor_albedo.view_of()
+    let floor_nrm: [u32] = s.tex.floor_norm.view_of()
+    let shd_depth: [f32] = s.shadow.depth.view_of()
+    let shd_size = s.shadow.size
+    let light_vp = s.shadow.light_vp
+
+    for i in 0..s.tiles.len() {
+        shade_single_tile(
+            mut s.tiles[i], tris_view, params, 0u32, frag_opt, mut vm, mut vm4,
+            tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
+            shd_depth, shd_size, light_vp,
+        )
+    }
+    blit_tiles_to_fb(s.tiles.view_of(), s.width, s.height, mut fb)
+    let dt = std.perf.now_ns() - t0
+    FrameStats {
+        width: s.width, height: s.height
+        tri_input: (indices.len() / 3u64).to_u32()
+        tri_visible: s.tri_pool.len().to_u32()
+        active_tiles, total_tiles, worker_threads: 1u32
+        render_ns: dt, hot_allocs: 0u64
+    }
+}
+
+// Renders a frame using pre-built caller-supplied vertex/index buffers + optional SPIR-V vertex shader!
+pub fn SuperTileScheduler.render_indexed_frame(
+    mut s: SuperTileScheduler,
+    verts: [Vertex],
+    indices: [u32],
+    vert_opt: Option<SpirvModule>,
+    pc: PushConstants,
+    vp: Mat4,
+    model: Mat4,
+    params: FrameParams,
+    frag_opt: Option<SpirvModule>,
+    mut fb: [u32],
+    worker_count: u32,
+) -> FrameStats needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    if (params.flags & FLAG_SHADOWS) != 0u32 {
+        render_shadow_map(verts, indices, model, params.key_light, mut s.shadow)
+    }
+    match vert_opt {
+        .Some(vm_mod) => { setup_triangles_spirv_vert(verts, indices, vm_mod, pc, s.width, s.height, mut s.tri_pool) }
+        .None => { setup_triangles(verts, indices, vp, model, s.width, s.height, mut s.tri_pool) }
+    }
+    let active_tiles = bin_triangles(mut s)
+    let total_tiles = s.tiles.len().to_u32()
+    let w_cnt = if worker_count == 0u32 { 1u32 } else { worker_count }
+    let chunk_u64 = if total_tiles <= w_cnt { 1u64 } else {
+        let raw = ((total_tiles + (w_cnt * 4u32) - 1u32) / (w_cnt * 4u32)).to_u64()
+        if raw < 4u64 { 4u64 } else { raw }
+    }
+    let tris_view: [TriSetup] = s.tri_pool.view_of()
+    let tex_size = s.tex.size
+    let metal_alb: [u32] = s.tex.metal_albedo.view_of()
+    let metal_nrm: [u32] = s.tex.metal_norm.view_of()
+    let gold_alb: [u32] = s.tex.gold_albedo.view_of()
+    let gold_nrm: [u32] = s.tex.gold_norm.view_of()
+    let floor_alb: [u32] = s.tex.floor_albedo.view_of()
+    let floor_nrm: [u32] = s.tex.floor_norm.view_of()
+    let shd_depth: [f32] = s.shadow.depth.view_of()
+    let shd_size = s.shadow.size
+    let light_vp = s.shadow.light_vp
+    let bound_for_vm = match frag_opt { .Some(m) => m.bound, .None => 0u32 }
+
+    std.tasks.par_for_chunks_mut(mut s.tiles, chunk_u64) { chunk_idx, mut slice =>
+        let wid = (chunk_idx % w_cnt.to_u64()).to_u32()
+        let vm = if params.shade_mode == SHADE_SPIRV_VM && bound_for_vm > 0u32 { SpirvVm.new(bound_for_vm, SPIRV_DEFAULT_FUEL) } else { SpirvVm.new(0u32, 0u32) }
+        let vm4 = if params.shade_mode == SHADE_SPIRV_VM && bound_for_vm > 0u32 { SpirvVm4.new(bound_for_vm, SPIRV_DEFAULT_FUEL) } else { SpirvVm4.new(0u32, 0u32) }
+        for i in 0..slice.len() {
+            shade_single_tile(
+                mut slice[i], tris_view, params, wid, frag_opt, mut vm, mut vm4,
+                tex_size, metal_alb, metal_nrm, gold_alb, gold_nrm, floor_alb, floor_nrm,
+                shd_depth, shd_size, light_vp,
+            )
+        }
+    }
+    blit_tiles_to_fb_parallel(s.tiles.view_of(), s.tiles_x, s.width, s.height, mut fb)
+    let dt = std.perf.now_ns() - t0
+    FrameStats {
+        width: s.width, height: s.height
+        tri_input: (indices.len() / 3u64).to_u32()
+        tri_visible: s.tri_pool.len().to_u32()
+        active_tiles, total_tiles, worker_threads: w_cnt
+        render_ns: dt, hot_allocs: 0u64
     }
 }

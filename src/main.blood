@@ -101,15 +101,15 @@ priv fn run_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails {
     // 4. Real GLSL -> SPIR-V (glslangValidator) binary shader VM render
     let p_spirv = FrameParams { width: HERO_W, height: HERO_H, shade_mode: SHADE_SPIRV_VM, eye, time_s: 0.65, heatmap_split_x: -1.0 }
     let spv_sub = if spirv_mod.uses_io_vars {
-        "GLSLANGVALIDATOR -V * REACTOR.FRAG.SPV"
+        "GLSLANGVALIDATOR -V * 4-WIDE SIMD SPIR-V VM"
     } else {
-        "DECODED 0X07230203 * FUEL-GUARDED SHADER VM"
+        "DECODED 0X07230203 * 4-WIDE SIMD SHADER VM"
     }
     let s4 = SuperTileScheduler.render_frame(mut sched, verts.view_of(), indices.view_of(), vp, model, p_spirv, .Some(spirv_mod), mut fb, workers)
     let c4 = SuperTileScheduler.count_worker_tiles(sched)
     apply_bloom_and_vignette(mut fb, HERO_W, HERO_H, mut bloom, 0.60)
     apply_fxaa_parallel(mut fb, HERO_W, HERO_H, mut bloom)
-    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s4, "GLSL -> SPIR-V VM", spv_sub, c4, SHADE_SPIRV_VM)
+    draw_hud_with_cores(mut fb, HERO_W, HERO_H, s4, "SPIR-V SIMD4 VM", spv_sub, c4, SHADE_SPIRV_VM)
     std.sys.Fs.write("target/hero_spirv.png", encode_png_rgba(fb.view_of(), HERO_W, HERO_H))?
     std.sys.Stdio.eprintln("wrote target/hero_spirv.png (${fmt_ms(s4.render_ns)} ms)")
 }

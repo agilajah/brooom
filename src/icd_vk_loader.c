@@ -19,6 +19,15 @@ extern int32_t brooom_real_vk_submit_draw(
     const uint32_t *spv_ptr, size_t spv_len,
     uint32_t *out_rgba_ptr, size_t out_rgba_len
 );
+extern int32_t brooom_real_vk_submit_indexed_draw(
+    uint32_t width, uint32_t height, uint32_t index_count,
+    const float *verts_ptr, size_t verts_len,
+    const uint32_t *idx_ptr, size_t idx_len,
+    const float *pc_ptr, size_t pc_len,
+    const uint32_t *vert_spv_ptr, size_t vert_spv_len,
+    const uint32_t *frag_spv_ptr, size_t frag_spv_len,
+    uint32_t *out_rgba_ptr, size_t out_rgba_len
+);
 
 typedef struct { uintptr_t loader_magic; } BrooomDispatchable;
 
@@ -31,6 +40,13 @@ typedef struct {
     uint8_t *bytes;
     size_t size;
 } BrooomMemory;
+
+typedef struct {
+    size_t size;
+    VkBufferUsageFlags usage;
+    BrooomMemory *bound_mem;
+    size_t mem_offset;
+} BrooomBuffer;
 
 typedef struct {
     uint32_t width;
@@ -50,6 +66,7 @@ typedef struct {
 } BrooomFramebuffer;
 
 typedef struct {
+    BrooomShader *vert_shader;
     BrooomShader *frag_shader;
 } BrooomPipeline;
 
@@ -57,6 +74,14 @@ typedef struct {
     uintptr_t loader_magic;
     int recording;
     int draw_count;
+    int indexed_draw;
+    uint32_t index_count;
+    BrooomBuffer *vertex_buf;
+    size_t vertex_off;
+    BrooomBuffer *index_buf;
+    size_t index_off;
+    uint8_t push_constants[128];
+    uint32_t push_size;
     BrooomFramebuffer *fb;
     BrooomPipeline *pipeline;
 } BrooomCmdBuf;
@@ -445,6 +470,40 @@ static void VKAPI_CALL icd_vkFreeMemory(VkDevice dev, VkDeviceMemory mem, const 
     }
 }
 
+static VkResult VKAPI_CALL icd_vkCreateBuffer(VkDevice dev, const VkBufferCreateInfo *pInfo, const VkAllocationCallbacks *pAlloc, VkBuffer *pBuf) {
+    (void)dev; (void)pAlloc;
+    if (!pInfo || !pBuf) return VK_ERROR_INITIALIZATION_FAILED;
+    BrooomBuffer *b = (BrooomBuffer *)calloc(1, sizeof(BrooomBuffer));
+    if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    b->size = (size_t)pInfo->size;
+    b->usage = pInfo->usage;
+    *pBuf = (VkBuffer)b;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL icd_vkDestroyBuffer(VkDevice dev, VkBuffer buf, const VkAllocationCallbacks *pAlloc) {
+    (void)dev; (void)pAlloc;
+    free((void *)buf);
+}
+
+static void VKAPI_CALL icd_vkGetBufferMemoryRequirements(VkDevice dev, VkBuffer buf, VkMemoryRequirements *pReq) {
+    (void)dev;
+    BrooomBuffer *b = (BrooomBuffer *)buf;
+    if (!pReq) return;
+    pReq->size = b ? b->size : 0;
+    pReq->alignment = 16;
+    pReq->memoryTypeBits = 1;
+}
+
+static VkResult VKAPI_CALL icd_vkBindBufferMemory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize offset) {
+    (void)dev;
+    BrooomBuffer *b = (BrooomBuffer *)buf;
+    if (!b || !mem) return VK_ERROR_INITIALIZATION_FAILED;
+    b->bound_mem = (BrooomMemory *)mem;
+    b->mem_offset = (size_t)offset;
+    return VK_SUCCESS;
+}
+
 static VkResult VKAPI_CALL icd_vkBindImageMemory(VkDevice dev, VkImage img, VkDeviceMemory mem, VkDeviceSize offset) {
     (void)dev; (void)offset;
     BrooomImage *vi = (BrooomImage *)img;
@@ -529,7 +588,9 @@ static VkResult VKAPI_CALL icd_vkCreateGraphicsPipelines(
         BrooomPipeline *p = (BrooomPipeline *)calloc(1, sizeof(BrooomPipeline));
         if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
         for (uint32_t s = 0; s < pInfos[i].stageCount; s++) {
-            if (pInfos[i].pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+            if (pInfos[i].pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT) {
+                p->vert_shader = (BrooomShader *)pInfos[i].pStages[s].module;
+            } else if (pInfos[i].pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 p->frag_shader = (BrooomShader *)pInfos[i].pStages[s].module;
             }
         }
@@ -599,6 +660,54 @@ static void VKAPI_CALL icd_vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineBind
     if (cb) cb->pipeline = (BrooomPipeline *)p;
 }
 
+static void VKAPI_CALL icd_vkCmdBindVertexBuffers(
+    VkCommandBuffer cmd, uint32_t firstBinding, uint32_t bindingCount,
+    const VkBuffer *pBuffers, const VkDeviceSize *pOffsets
+) {
+    (void)firstBinding;
+    BrooomCmdBuf *cb = (BrooomCmdBuf *)cmd;
+    if (cb && bindingCount > 0 && pBuffers) {
+        cb->vertex_buf = (BrooomBuffer *)pBuffers[0];
+        cb->vertex_off = pOffsets ? (size_t)pOffsets[0] : 0u;
+    }
+}
+
+static void VKAPI_CALL icd_vkCmdBindIndexBuffer(
+    VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType
+) {
+    (void)indexType;
+    BrooomCmdBuf *cb = (BrooomCmdBuf *)cmd;
+    if (cb) {
+        cb->index_buf = (BrooomBuffer *)buffer;
+        cb->index_off = (size_t)offset;
+    }
+}
+
+static void VKAPI_CALL icd_vkCmdPushConstants(
+    VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
+    uint32_t offset, uint32_t size, const void *pValues
+) {
+    (void)layout; (void)stageFlags;
+    BrooomCmdBuf *cb = (BrooomCmdBuf *)cmd;
+    if (cb && pValues && offset + size <= sizeof(cb->push_constants)) {
+        memcpy(cb->push_constants + offset, pValues, size);
+        if (offset + size > cb->push_size) cb->push_size = offset + size;
+    }
+}
+
+static void VKAPI_CALL icd_vkCmdDrawIndexed(
+    VkCommandBuffer cmd, uint32_t indexCount, uint32_t instanceCount,
+    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance
+) {
+    (void)instanceCount; (void)firstIndex; (void)vertexOffset; (void)firstInstance;
+    BrooomCmdBuf *cb = (BrooomCmdBuf *)cmd;
+    if (cb) {
+        cb->draw_count++;
+        cb->indexed_draw = 1;
+        cb->index_count = indexCount;
+    }
+}
+
 static void VKAPI_CALL icd_vkCmdDraw(VkCommandBuffer cmd, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     (void)vc; (void)ic; (void)fv; (void)fi;
     BrooomCmdBuf *cb = (BrooomCmdBuf *)cmd;
@@ -620,6 +729,26 @@ static VkResult VKAPI_CALL icd_vkQueueSubmit(VkQueue q, uint32_t submitCount, co
             size_t px_count = (size_t)img->width * (size_t)img->height;
             if (px_count * 4u > img->bound_mem->size) continue;
 
+            if (cb->indexed_draw && cb->vertex_buf && cb->vertex_buf->bound_mem && cb->index_buf && cb->index_buf->bound_mem) {
+                const float *vptr = (const float *)(cb->vertex_buf->bound_mem->bytes + cb->vertex_buf->mem_offset + cb->vertex_off);
+                size_t v_floats = (cb->vertex_buf->size - cb->vertex_off) / sizeof(float);
+                const uint32_t *iptr = (const uint32_t *)(cb->index_buf->bound_mem->bytes + cb->index_buf->mem_offset + cb->index_off);
+                size_t i_count = cb->index_count;
+                const float *pc_ptr = (const float *)cb->push_constants;
+                size_t pc_floats = cb->push_size / sizeof(float);
+                const uint32_t *vspv = (cb->pipeline && cb->pipeline->vert_shader) ? cb->pipeline->vert_shader->words : NULL;
+                size_t vspv_len = (cb->pipeline && cb->pipeline->vert_shader) ? cb->pipeline->vert_shader->word_count : 0;
+                const uint32_t *fspv = (cb->pipeline && cb->pipeline->frag_shader) ? cb->pipeline->frag_shader->words : NULL;
+                size_t fspv_len = (cb->pipeline && cb->pipeline->frag_shader) ? cb->pipeline->frag_shader->word_count : 0;
+                int32_t rc = brooom_real_vk_submit_indexed_draw(
+                    img->width, img->height, cb->index_count,
+                    vptr, v_floats, iptr, i_count, pc_ptr, pc_floats,
+                    vspv, vspv_len, fspv, fspv_len,
+                    (uint32_t *)img->bound_mem->bytes, px_count
+                );
+                if (rc != 0) return rc;
+                continue;
+            }
             const uint32_t *spv_ptr = NULL;
             size_t spv_len = 0;
             uint32_t shade_mode = 0u; // SHADE_STUDIO_SIMD (or SHADE_SPIRV_VM when fragment shader attached!)
@@ -694,6 +823,14 @@ static PFN_vkVoidFunction icd_lookup_device_proc(const char *pName) {
     if (strcmp(pName, "vkEndCommandBuffer") == 0) return (PFN_vkVoidFunction)icd_vkEndCommandBuffer;
     if (strcmp(pName, "vkCmdBeginRenderPass") == 0) return (PFN_vkVoidFunction)icd_vkCmdBeginRenderPass;
     if (strcmp(pName, "vkCmdBindPipeline") == 0) return (PFN_vkVoidFunction)icd_vkCmdBindPipeline;
+    if (strcmp(pName, "vkCreateBuffer") == 0) return (PFN_vkVoidFunction)icd_vkCreateBuffer;
+    if (strcmp(pName, "vkDestroyBuffer") == 0) return (PFN_vkVoidFunction)icd_vkDestroyBuffer;
+    if (strcmp(pName, "vkGetBufferMemoryRequirements") == 0) return (PFN_vkVoidFunction)icd_vkGetBufferMemoryRequirements;
+    if (strcmp(pName, "vkBindBufferMemory") == 0) return (PFN_vkVoidFunction)icd_vkBindBufferMemory;
+    if (strcmp(pName, "vkCmdBindVertexBuffers") == 0) return (PFN_vkVoidFunction)icd_vkCmdBindVertexBuffers;
+    if (strcmp(pName, "vkCmdBindIndexBuffer") == 0) return (PFN_vkVoidFunction)icd_vkCmdBindIndexBuffer;
+    if (strcmp(pName, "vkCmdPushConstants") == 0) return (PFN_vkVoidFunction)icd_vkCmdPushConstants;
+    if (strcmp(pName, "vkCmdDrawIndexed") == 0) return (PFN_vkVoidFunction)icd_vkCmdDrawIndexed;
     if (strcmp(pName, "vkCmdDraw") == 0) return (PFN_vkVoidFunction)icd_vkCmdDraw;
     if (strcmp(pName, "vkCmdEndRenderPass") == 0) return (PFN_vkVoidFunction)icd_vkCmdEndRenderPass;
     return NULL;
