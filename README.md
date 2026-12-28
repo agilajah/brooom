@@ -50,7 +50,9 @@ make still        # render docs/hero_*.png frames (1280×720)
 make wasm         # sync shared OS-free modules & rebuild web/dist/brooom.wasm
 ```
 
-## Headless Cloud Batch Rendering (Noosfera Cloud / CPU Servers)
+## Headless Cloud Batch Rendering (Cloud Sandboxes & CPU Servers)
+
+Works on any headless Linux CPU server or cloud sandbox (for example: Docker, Firecracker microVMs, Fly.io, or CI runners):
 
 ```sh
 ./target/brooom render-batch <frames> <out_dir> [width] [height] [reactor|stress100k]
