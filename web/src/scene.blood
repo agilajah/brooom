@@ -680,7 +680,7 @@ priv fn draw_px_block(
     }
 }
 
-// Crisp 12x12 tilted flying broom pixel icon matching docs/logo.svg.
+// Crisp 12x12 tilted flying broom + glossy Blood droplet pixel icon matching docs/logo.svg.
 priv fn draw_broom_icon(
     mut fb: [u32],
     width: u32,
@@ -691,14 +691,23 @@ priv fn draw_broom_icon(
 ) {
     let c_handle = pack_rgba8(232u8, 238u8, 248u8, 255u8)
     let c_shade = pack_rgba8(166u8, 183u8, 212u8, 255u8)
-    let c_collar = pack_rgba8(255u8, 62u8, 96u8, 255u8)
+    let c_blood = pack_rgba8(255u8, 36u8, 76u8, 255u8)
+    let c_gloss = pack_rgba8(255u8, 179u8, 196u8, 255u8)
     let c_bristle = pack_rgba8(255u8, 178u8, 72u8, 255u8)
     let c_hi = pack_rgba8(255u8, 224u8, 122u8, 255u8)
     let c_speed = pack_rgba8(56u8, 224u8, 255u8, 255u8)
 
-    // Cyan speed sparks (top-left)
-    draw_px_block(mut fb, width, height, ox, oy, 1u32, 3u32, scale, c_speed)
-    draw_px_block(mut fb, width, height, ox, oy, 2u32, 3u32, scale, c_speed)
+    // Glossy crimson Blood droplet (upper-left)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 0u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 1u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 1u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 1u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 2u32, scale, c_gloss)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 2u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 2u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 3u32, scale, c_blood)
+
+    // Crisp cyan speed streak
     draw_px_block(mut fb, width, height, ox, oy, 0u32, 5u32, scale, c_speed)
     draw_px_block(mut fb, width, height, ox, oy, 1u32, 5u32, scale, c_speed)
 
@@ -714,13 +723,13 @@ priv fn draw_broom_icon(
     draw_px_block(mut fb, width, height, ox, oy, 6u32, 5u32, scale, c_handle)
     draw_px_block(mut fb, width, height, ox, oy, 7u32, 5u32, scale, c_shade)
 
-    // Crimson collar wrap
-    draw_px_block(mut fb, width, height, ox, oy, 4u32, 5u32, scale, c_collar)
-    draw_px_block(mut fb, width, height, ox, oy, 5u32, 6u32, scale, c_collar)
-    draw_px_block(mut fb, width, height, ox, oy, 6u32, 7u32, scale, c_collar)
-    draw_px_block(mut fb, width, height, ox, oy, 7u32, 8u32, scale, c_collar)
+    // Bold Blood-crimson collar wrap
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 5u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 6u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 6u32, 7u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 7u32, 8u32, scale, c_blood)
 
-    // Flared golden-amber bristles with highlight streaks & crisp notches
+    // Flared golden-amber bristles with highlight streaks & crimson blood-dipped tips
     draw_px_block(mut fb, width, height, ox, oy, 3u32, 6u32, scale, c_bristle)
     draw_px_block(mut fb, width, height, ox, oy, 4u32, 6u32, scale, c_hi)
     draw_px_block(mut fb, width, height, ox, oy, 2u32, 7u32, scale, c_bristle)
@@ -735,15 +744,15 @@ priv fn draw_broom_icon(
     draw_px_block(mut fb, width, height, ox, oy, 5u32, 8u32, scale, c_bristle)
     draw_px_block(mut fb, width, height, ox, oy, 6u32, 8u32, scale, c_bristle)
 
-    draw_px_block(mut fb, width, height, ox, oy, 1u32, 9u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 9u32, scale, c_blood)
     draw_px_block(mut fb, width, height, ox, oy, 3u32, 9u32, scale, c_bristle)
     draw_px_block(mut fb, width, height, ox, oy, 4u32, 9u32, scale, c_hi)
     draw_px_block(mut fb, width, height, ox, oy, 5u32, 9u32, scale, c_bristle)
     draw_px_block(mut fb, width, height, ox, oy, 6u32, 9u32, scale, c_bristle)
 
-    draw_px_block(mut fb, width, height, ox, oy, 2u32, 10u32, scale, c_bristle)
-    draw_px_block(mut fb, width, height, ox, oy, 4u32, 10u32, scale, c_bristle)
-    draw_px_block(mut fb, width, height, ox, oy, 5u32, 10u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 10u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 10u32, scale, c_blood)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 10u32, scale, c_blood)
 }
 
 pub fn draw_hud(
