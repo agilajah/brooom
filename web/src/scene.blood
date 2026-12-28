@@ -654,6 +654,98 @@ priv fn fmt_fixed1(val: f32) -> str {
     "${whole}.${frac}"
 }
 
+priv fn draw_px_block(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    ox: u32,
+    oy: u32,
+    gx: u32,
+    gy: u32,
+    scale: u32,
+    rgba: u32,
+) {
+    let w_u64 = width.to_u64()
+    let px0 = ox + gx * scale
+    let py0 = oy + gy * scale
+    for sy in 0u32..scale {
+        let py = py0 + sy
+        if py >= height { continue }
+        let row = py.to_u64() * w_u64
+        for sx in 0u32..scale {
+            let px = px0 + sx
+            if px >= width { continue }
+            fb[row + px.to_u64()] = rgba
+        }
+    }
+}
+
+// Crisp 12x12 tilted flying broom pixel icon matching docs/logo.svg.
+priv fn draw_broom_icon(
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+    ox: u32,
+    oy: u32,
+    scale: u32,
+) {
+    let c_handle = pack_rgba8(232u8, 238u8, 248u8, 255u8)
+    let c_shade = pack_rgba8(166u8, 183u8, 212u8, 255u8)
+    let c_collar = pack_rgba8(255u8, 62u8, 96u8, 255u8)
+    let c_bristle = pack_rgba8(255u8, 178u8, 72u8, 255u8)
+    let c_hi = pack_rgba8(255u8, 224u8, 122u8, 255u8)
+    let c_speed = pack_rgba8(56u8, 224u8, 255u8, 255u8)
+
+    // Cyan speed sparks (top-left)
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 3u32, scale, c_speed)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 3u32, scale, c_speed)
+    draw_px_block(mut fb, width, height, ox, oy, 0u32, 5u32, scale, c_speed)
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 5u32, scale, c_speed)
+
+    // Tilted diagonal handle (top-right -> center)
+    draw_px_block(mut fb, width, height, ox, oy, 10u32, 1u32, scale, c_handle)
+    draw_px_block(mut fb, width, height, ox, oy, 11u32, 1u32, scale, c_shade)
+    draw_px_block(mut fb, width, height, ox, oy, 9u32, 2u32, scale, c_handle)
+    draw_px_block(mut fb, width, height, ox, oy, 10u32, 2u32, scale, c_shade)
+    draw_px_block(mut fb, width, height, ox, oy, 8u32, 3u32, scale, c_handle)
+    draw_px_block(mut fb, width, height, ox, oy, 9u32, 3u32, scale, c_shade)
+    draw_px_block(mut fb, width, height, ox, oy, 7u32, 4u32, scale, c_handle)
+    draw_px_block(mut fb, width, height, ox, oy, 8u32, 4u32, scale, c_shade)
+    draw_px_block(mut fb, width, height, ox, oy, 6u32, 5u32, scale, c_handle)
+    draw_px_block(mut fb, width, height, ox, oy, 7u32, 5u32, scale, c_shade)
+
+    // Crimson collar wrap
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 5u32, scale, c_collar)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 6u32, scale, c_collar)
+    draw_px_block(mut fb, width, height, ox, oy, 6u32, 7u32, scale, c_collar)
+    draw_px_block(mut fb, width, height, ox, oy, 7u32, 8u32, scale, c_collar)
+
+    // Flared golden-amber bristles with highlight streaks & crisp notches
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 6u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 6u32, scale, c_hi)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 7u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 7u32, scale, c_hi)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 7u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 7u32, scale, c_hi)
+
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 8u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 8u32, scale, c_hi)
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 8u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 8u32, scale, c_hi)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 8u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 6u32, 8u32, scale, c_bristle)
+
+    draw_px_block(mut fb, width, height, ox, oy, 1u32, 9u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 3u32, 9u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 9u32, scale, c_hi)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 9u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 6u32, 9u32, scale, c_bristle)
+
+    draw_px_block(mut fb, width, height, ox, oy, 2u32, 10u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 4u32, 10u32, scale, c_bristle)
+    draw_px_block(mut fb, width, height, ox, oy, 5u32, 10u32, scale, c_bristle)
+}
+
 pub fn draw_hud(
     mut fb: [u32],
     width: u32,
@@ -684,16 +776,17 @@ pub fn draw_hud_with_cores(
         _ => (255u8, 62u8, 96u8)
     }
 
-    // Top-left title pill
+    // Top-left title pill with tiny flying broom icon
     let title = "BROOOM // BLOOD"
     let title_px = title.len().to_u32() * 18u32
     let sub_px = subtitle.len().to_u32() * 12u32
     let top_inner = if title_px > sub_px { title_px } else { sub_px }
-    let top_w = top_inner + 36u32
+    let top_w = top_inner + 66u32
     let top_h = 66u32
     draw_glass_rect(mut fb, width, height, 24u32, 22u32, top_w, top_h, ar, ag, ab)
-    draw_text(mut fb, width, height, title, 40u32, 33u32, 3u32, 252u8, 248u8, 254u8)
-    draw_text(mut fb, width, height, subtitle, 40u32, 62u32, 2u32, 152u8, 216u8, 248u8)
+    draw_broom_icon(mut fb, width, height, 36u32, 39u32, 2u32)
+    draw_text(mut fb, width, height, title, 70u32, 33u32, 3u32, 252u8, 248u8, 254u8)
+    draw_text(mut fb, width, height, subtitle, 70u32, 62u32, 2u32, 152u8, 216u8, 248u8)
 
     // Top-right 8-core live scheduler sparkbar pill (when core counts present)
     let max_c: u32 = 0u32

@@ -1,4 +1,4 @@
-# BROOOM (`v0.5.0`)
+# <img src="docs/logo.svg" width="28" height="28" alt="BROOOM" align="absmiddle" /> BROOOM (`v0.5.0`)
 
 **Pure-Blood CPU Software Vulkan 1.4 ICD & 4-wide SIMD rasterizer** — inspired by [Google VROOOM](https://github.com/google/vrooom), built for deterministic headless rendering on CPU machines without a GPU (and multi-core WebAssembly in the browser).
 
